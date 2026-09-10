@@ -11,6 +11,8 @@ import { dashboardRoutes } from './routes/dashboard';
 import { metaRoutes } from './routes/meta';
 import { processCardRoutes } from './routes/process-cards';
 import { productionPlanRoutes } from './routes/production-plans';
+import { heatTreatmentRecipeRoutes } from './routes/heat-treatment-recipes';
+import { productionScheduleRoutes } from './routes/production-schedule';
 
 const server = Fastify({
   logger: appConfig.serverLogEnabled,
@@ -36,6 +38,8 @@ await server.register(metaRoutes, { prefix: '/api/meta' });
 await server.register(adminRoutes, { prefix: '/api/admin' });
 await server.register(processCardRoutes, { prefix: '/api/process-cards' });
 await server.register(productionPlanRoutes, { prefix: '/api/production-plans' });
+if (HEAT_TREATMENT_LIBRARY_ENABLED) await server.register(heatTreatmentRecipeRoutes, { prefix: '/api/heat-treatment-recipes' });
+await server.register(productionScheduleRoutes, { prefix: '/api/production-schedule' });
 
 const distPath = path.join(projectRoot, 'dist');
 const indexFile = path.join(distPath, 'index.html');
@@ -72,3 +76,4 @@ server.listen({ port: appConfig.port, host: appConfig.host }).catch((error) => {
   console.error(error);
   process.exit(1);
 });
+import { HEAT_TREATMENT_LIBRARY_ENABLED } from '../shared/features';

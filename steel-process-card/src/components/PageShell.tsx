@@ -95,6 +95,9 @@ export function PageShell() {
               <NavLink to="/production-plans" className="nav-link" onClick={closeMobileMenu} title="计划单列表">
                 <NavIcon>▧</NavIcon><span className="nav-link__label">计划单列表</span>
               </NavLink>
+              <NavLink to="/production-schedule" className="nav-link" onClick={closeMobileMenu} title="生产排程">
+                <NavIcon>▦</NavIcon><span className="nav-link__label">生产排程</span>
+              </NavLink>
               {canCreateCards ? (
                 <NavLink to="/cards/new" className="nav-link" onClick={closeMobileMenu} title="新建工艺卡">
                   <NavIcon>＋</NavIcon><span className="nav-link__label">新建工艺卡</span>
@@ -110,6 +113,9 @@ export function PageShell() {
                 <NavLink to="/settings/departments" className="nav-link" onClick={closeMobileMenu} title="生产部门设置">
                   <NavIcon>◇</NavIcon><span className="nav-link__label">生产部门设置</span>
                 </NavLink>
+                {HEAT_TREATMENT_LIBRARY_ENABLED ? <NavLink to="/settings/heat-treatment" className="nav-link" onClick={closeMobileMenu} title="热处理工艺库">
+                  <NavIcon>♨</NavIcon><span className="nav-link__label">热处理工艺库</span>
+                </NavLink> : null}
                 <NavLink to="/settings/users" className="nav-link" onClick={closeMobileMenu} title="账号管理">
                   <NavIcon>◎</NavIcon><span className="nav-link__label">账号管理</span>
                 </NavLink>
@@ -146,3 +152,4 @@ export function PageShell() {
     </div>
   );
 }
+import { HEAT_TREATMENT_LIBRARY_ENABLED } from '../../shared/features';

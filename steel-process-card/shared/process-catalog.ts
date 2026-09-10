@@ -1,3 +1,4 @@
+import { HEAT_TREATMENT_LIBRARY_ENABLED } from './features';
 import type {
   CardPermissions,
   CardOperation,
@@ -225,8 +226,15 @@ export const PROCESS_CATALOG: OperationDefinition[] = [
         inputType: 'textarea',
         showForDetailTypes: ['其他'],
       },
+      {
+        key: 'standardProcessText',
+        label: '标准工艺原文',
+        printLabel: '标准工艺',
+        inputType: 'textarea',
+        hideForDetailTypes: ['其他'],
+      },
     ],
-    optionCatalog: createOptions('heat-treatment', ['退火', '固溶', '调质', '时效', '其他']),
+    optionCatalog: createOptions('heat-treatment', HEAT_TREATMENT_LIBRARY_ENABLED ? ['退火', '固溶', '淬火', '回火', '调质', '时效', '其他'] : ['退火', '固溶', '调质', '时效', '其他']),
   },
   {
     code: 'straightening',

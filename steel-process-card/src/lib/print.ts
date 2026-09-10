@@ -44,6 +44,7 @@ const compactFieldText = (
 ) =>
   fields
     .filter((field) => isFieldVisible(field, { detailSeq: 0, detailType, params }))
+    .filter((field) => !(field.key === 'performance' && params.standardRecipeId))
     .map((field) => {
       const value = params[field.key]?.trim();
       return value ? `${field.printLabel ?? field.label}：${formatPrintValueWithUnit(value, field.unit)}` : '';

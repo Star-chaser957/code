@@ -206,3 +206,24 @@ CREATE TABLE IF NOT EXISTS process_card_plan_links (
 );
 
 CREATE INDEX IF NOT EXISTS idx_process_card_plan_links_plan_id ON process_card_plan_links (production_plan_id);
+
+CREATE TABLE IF NOT EXISTS production_operation_progress (
+  id TEXT PRIMARY KEY,
+  business_card_id TEXT NOT NULL,
+  operation_code TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'not_started',
+  scheduled_start_date TEXT NOT NULL DEFAULT '',
+  scheduled_end_date TEXT NOT NULL DEFAULT '',
+  actual_start_date TEXT NOT NULL DEFAULT '',
+  actual_end_date TEXT NOT NULL DEFAULT '',
+  completed_quantity TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  updated_by_user_id TEXT NOT NULL DEFAULT '',
+  updated_by_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (business_card_id, operation_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_production_progress_business_card ON production_operation_progress (business_card_id);
+CREATE INDEX IF NOT EXISTS idx_production_progress_status ON production_operation_progress (status);

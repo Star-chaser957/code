@@ -1,0 +1,553 @@
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import dayjs from 'dayjs';
+import { useNavigate } from 'react-router-dom';
+import type {
+  ProductionOperationProgress,
+  ProductionScheduleCard,
+  ProductionScheduleFilters,
+  ProductionScheduleOperation,
+  ProductionScheduleOverview,
+} from '../../shared/types';
+import { PROCESS_CATALOG } from '../../shared/process-catalog';
+import { useToast } from '../components/ToastProvider';
+import { api } from '../lib/api';
+
+type SelectedOperation = {
+  card: ProductionScheduleCard;
+  operation: ProductionScheduleOperation;
+};
+
+type ScheduleComparison = {
+  label: string;
+  tone: 'success' | 'danger' | 'active' | 'pending';
+  plannedDays: number;
+  scheduledDays: number | null;
+  baselineLabel: '原计划' | '实际排产';
+  actualDays: number | null;
+  cycleVarianceDays: number | null;
+  completionVarianceDays: number | null;
+};
+
+const DAY_WIDTH = 42;
+const CARD_WIDTH = 286;
+const MAX_RANGE_DAYS = 62;
+
+
+function buildDateRange(startDate: string, endDate: string) {
+  const start = dayjs(startDate);
+  const end = dayjs(endDate);
+  if (!start.isValid() || !end.isValid() || end.isBefore(start, 'day')) {
+    return [];
+  }
+  const count = Math.min(end.diff(start, 'day') + 1, MAX_RANGE_DAYS);
+  return Array.from({ length: count }, (_, index) => start.add(index, 'day').format('YYYY-MM-DD'));
+}
+
+function operationColor(code: string) {
+  const index = PROCESS_CATALOG.findIndex((item) => item.code === code);
+  const seed = index >= 0 ? index : Array.from(code).reduce((total, character) => total * 31 + character.charCodeAt(0), 0);
+  return `hsl(${Math.abs(seed * 137.508) % 360}, 52%, 36%)`;
+}
+
+function rangePosition(startDate: string, endDate: string, days: string[]) {
+  if (!startDate || !endDate || days.length === 0) {
+    return null;
+  }
+  const visibleStart = dayjs(startDate).isBefore(days[0], 'day')
+    ? days[0]
+    : startDate;
+  const visibleEnd = dayjs(endDate).isAfter(days.at(-1), 'day')
+    ? days.at(-1) ?? endDate
+    : endDate;
+  if (dayjs(visibleEnd).isBefore(visibleStart, 'day')) {
+    return null;
+  }
+  const left = dayjs(visibleStart).diff(days[0], 'day') * DAY_WIDTH;
+  const width = (dayjs(visibleEnd).diff(visibleStart, 'day') + 1) * DAY_WIDTH;
+  return { left, width };
+}
+
+function getScheduleComparison(
+  operation: ProductionScheduleOperation,
+  progress: ProductionOperationProgress = operation.progress,
+): ScheduleComparison {
+  const plannedDays = dayjs(operation.plannedEndDate).diff(operation.plannedStartDate, 'day') + 1;
+  const hasScheduledRange = Boolean(progress.scheduledStartDate && progress.scheduledEndDate);
+  const baselineStartDate = hasScheduledRange ? progress.scheduledStartDate : operation.plannedStartDate;
+  const baselineEndDate = hasScheduledRange ? progress.scheduledEndDate : operation.plannedEndDate;
+  const scheduledDays = hasScheduledRange
+    ? dayjs(progress.scheduledEndDate).diff(progress.scheduledStartDate, 'day') + 1
+    : null;
+  const baselineLabel = hasScheduledRange ? '实际排产' : '原计划';
+  const actualDays = progress.actualStartDate && progress.actualEndDate
+    ? dayjs(progress.actualEndDate).diff(progress.actualStartDate, 'day') + 1
+    : null;
+  if (progress.actualEndDate) {
+    const difference = dayjs(progress.actualEndDate).diff(baselineEndDate, 'day');
+    return {
+      label: difference < 0 ? `较${baselineLabel}提前 ${Math.abs(difference)} 天` : difference > 0 ? `较${baselineLabel}延期 ${difference} 天` : `按${baselineLabel}完成`,
+      tone: difference > 0 ? 'danger' : 'success',
+      plannedDays,
+      scheduledDays,
+      baselineLabel,
+      actualDays,
+      cycleVarianceDays: actualDays === null
+        ? null
+        : actualDays - dayjs(baselineEndDate).diff(baselineStartDate, 'day') - 1,
+      completionVarianceDays: difference,
+    };
+  }
+
+  if (progress.actualStartDate) {
+    const overdueDays = dayjs().startOf('day').diff(baselineEndDate, 'day');
+    return {
+      label: overdueDays > 0 ? `已延期 ${overdueDays} 天，尚未完成` : '正常进行',
+      tone: overdueDays > 0 ? 'danger' : 'active',
+      plannedDays,
+      scheduledDays,
+      baselineLabel,
+      actualDays: null,
+      cycleVarianceDays: null,
+      completionVarianceDays: overdueDays > 0 ? overdueDays : null,
+    };
+  }
+
+  return {
+    label: '实际数据待补充',
+    tone: 'pending',
+    plannedDays,
+    scheduledDays,
+    baselineLabel,
+    actualDays: null,
+    cycleVarianceDays: null,
+    completionVarianceDays: null,
+  };
+}
+
+function emptyProgress(): ProductionOperationProgress {
+  return {
+    status: 'not_started',
+    scheduledQuantity: '',
+    scheduledStartDate: '',
+    scheduledEndDate: '',
+    actualStartDate: '',
+    actualEndDate: '',
+    completedQuantity: '',
+    note: '',
+    updatedByName: '',
+    updatedAt: '',
+  };
+}
+
+function TimelineView({
+  cards,
+  days,
+  selected,
+  onSelect,
+  onOpenCard,
+}: {
+  cards: ProductionScheduleCard[];
+  days: string[];
+  selected: SelectedOperation | null;
+  onSelect: (selection: SelectedOperation) => void;
+  onOpenCard: (cardId: string) => void;
+}) {
+  const timelineWidth = days.length * DAY_WIDTH;
+  const rowStyle = { gridTemplateColumns: `${CARD_WIDTH}px ${timelineWidth}px` };
+
+  return (
+    <div className="schedule-scroll">
+      <div className="schedule-timeline" style={{ minWidth: CARD_WIDTH + timelineWidth }}>
+        <div className="schedule-timeline__header" style={rowStyle}>
+          <div className="schedule-timeline__corner">订单 / 产品</div>
+          <div className="schedule-timeline__days">
+            {days.map((date) => (
+              <div className={`schedule-day ${dayjs(date).day() === 0 || dayjs(date).day() === 6 ? 'is-weekend' : ''}`} key={date}>
+                <strong>{dayjs(date).format('D')}</strong>
+                <span>{dayjs(date).format('dd')}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+        {cards.map((card) => (
+          <div className="schedule-timeline__row" style={rowStyle} key={card.id}>
+            <button type="button" className="schedule-card-cell" onClick={() => onOpenCard(card.id)}>
+              <strong>{card.planNumber}</strong>
+              <span>{card.productName} · {card.material || '未填材质'}</span>
+              <small>V{card.versionNo}</small>
+            </button>
+            <div className="schedule-track" style={{ width: timelineWidth }}>
+              {days.map((date) => <i className={dayjs(date).day() === 0 || dayjs(date).day() === 6 ? 'is-weekend' : ''} key={date} />)}
+              {card.operations.map((operation) => {
+                const plannedPosition = rangePosition(operation.plannedStartDate, operation.plannedEndDate, days);
+                const comparison = getScheduleComparison(operation);
+                const isSelected = selected?.card.id === card.id && selected.operation.operationCode === operation.operationCode;
+                const scheduledPosition = rangePosition(
+                  operation.progress.scheduledStartDate,
+                  operation.progress.scheduledEndDate,
+                  days,
+                );
+                const runningActualEnd = operation.progress.actualEndDate || (
+                  operation.progress.actualStartDate ? dayjs().format('YYYY-MM-DD') : ''
+                );
+                const actualPosition = rangePosition(operation.progress.actualStartDate, runningActualEnd, days);
+                if (!plannedPosition && !scheduledPosition && !actualPosition) {
+                  return null;
+                }
+                return (
+                  <div className="schedule-operation-pair" key={operation.operationCode} style={{ '--operation-color': operationColor(operation.operationCode) } as CSSProperties}>
+                    {plannedPosition ? <button
+                      type="button"
+                      className={`schedule-operation schedule-operation--plan ${isSelected ? 'is-selected' : ''}`}
+                      style={{ left: plannedPosition.left, width: plannedPosition.width, '--operation-color': operationColor(operation.operationCode) } as CSSProperties}
+                      title={`${operation.operationName}\n计划：${operation.plannedStartDate} 至 ${operation.plannedEndDate}`}
+                      onClick={() => onSelect({ card, operation })}
+                    >
+                      <span>{operation.operationName}</span>
+                    </button> : null}
+                    {scheduledPosition ? (
+                      <button
+                        type="button"
+                        className={`schedule-operation schedule-operation--scheduled ${isSelected ? 'is-selected' : ''}`}
+                        style={{ left: scheduledPosition.left, width: scheduledPosition.width } as CSSProperties}
+                        title={`实际排产：${operation.progress.scheduledStartDate} 至 ${operation.progress.scheduledEndDate}`}
+                        onClick={() => onSelect({ card, operation })}
+                      >
+                        <span>排产 · {operation.operationName}</span>
+                      </button>
+                    ) : null}
+                    {actualPosition ? (
+                      <button
+                        type="button"
+                        className={`schedule-operation schedule-operation--actual comparison-${comparison.tone} ${isSelected ? 'is-selected' : ''}`}
+                        style={{ left: actualPosition.left, width: actualPosition.width } as CSSProperties}
+                        title={`实际：${operation.progress.actualStartDate} 至 ${operation.progress.actualEndDate || '进行中'}\n${comparison.label}`}
+                        onClick={() => onSelect({ card, operation })}
+                      >
+                        <span>实际 · {operation.operationName}</span>
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function OperationLoadView({
+  cards,
+  days,
+  onInspect,
+}: {
+  cards: ProductionScheduleCard[];
+  days: string[];
+  onInspect: (items: SelectedOperation[], title: string) => void;
+}) {
+  const operationGroups = useMemo(() => {
+    const groups = new Map<string, { key: string; name: string; sortOrder: number; items: SelectedOperation[] }>();
+    cards.forEach((card) => card.operations.forEach((operation) => {
+      const loadStartDate = operation.progress.scheduledStartDate || operation.plannedStartDate;
+      const loadEndDate = operation.progress.scheduledEndDate || operation.plannedEndDate;
+      if (!loadStartDate || !loadEndDate || !rangePosition(loadStartDate, loadEndDate, days)) {
+        return;
+      }
+      const key = `${operation.operationCode}\u0000${operation.operationName}`;
+      const group = groups.get(key) ?? {
+        key,
+        name: operation.operationName,
+        sortOrder: operation.sortOrder,
+        items: [],
+      };
+      group.items.push({ card, operation });
+      group.sortOrder = Math.min(group.sortOrder, operation.sortOrder);
+      groups.set(key, group);
+    }));
+    return Array.from(groups.values()).sort((left, right) =>
+      left.sortOrder - right.sortOrder || left.name.localeCompare(right.name, 'zh-CN'),
+    );
+  }, [cards, days]);
+
+  const loads = useMemo(() => {
+    const result = new Map<string, SelectedOperation[]>();
+    cards.forEach((card) => card.operations.forEach((operation) => {
+      const loadStartDate = operation.progress.scheduledStartDate || operation.plannedStartDate;
+      const loadEndDate = operation.progress.scheduledEndDate || operation.plannedEndDate;
+      if (!loadStartDate || !loadEndDate) {
+        return;
+      }
+      const operationKey = `${operation.operationCode}\u0000${operation.operationName}`;
+      days.forEach((date) => {
+        if (!dayjs(date).isBefore(loadStartDate, 'day') && !dayjs(date).isAfter(loadEndDate, 'day')) {
+          const key = `${operationKey}\u0000${date}`;
+          result.set(key, [...(result.get(key) ?? []), { card, operation }]);
+        }
+      });
+    }));
+    return result;
+  }, [cards, days]);
+
+  return (
+    <div className="schedule-scroll">
+      <table className="schedule-load-table">
+        <thead><tr><th>生产工序</th>{days.map((date) => <th key={date}><strong>{dayjs(date).format('D')}</strong><span>{dayjs(date).format('dd')}</span></th>)}</tr></thead>
+        <tbody>
+          {operationGroups.map((group) => (
+            <tr key={group.key}>
+              <th><button type="button" className="schedule-load-operation" onClick={() => onInspect(group.items, `${group.name} · 当前日期范围`)}><strong>{group.name}</strong><span>{group.items.length} 张订单</span></button></th>
+              {days.map((date) => {
+                const items = loads.get(`${group.key}\u0000${date}`) ?? [];
+                const recorded = items.filter((item) => item.operation.progress.scheduledQuantity !== '');
+                const quantity = recorded.reduce((total, item) => total + Number(item.operation.progress.scheduledQuantity), 0);
+                const level = items.length >= 4 ? 'high' : items.length >= 2 ? 'medium' : items.length > 0 ? 'low' : '';
+                return (
+                  <td key={date}>
+                    {items.length > 0 ? (
+                      <button type="button" className={`load-cell level-${level}`} title={items.map((item) => `${item.card.planNumber} · ${item.operation.department || '未填部门'}`).join('\n')} onClick={() => onInspect(items, `${group.name} · ${dayjs(date).format('M月D日')}`)}>
+                        <strong>{items.length}单</strong>
+                        <span>{recorded.length ? `${quantity.toLocaleString()}kg${recorded.length < items.length ? '（部分已填）' : ''}` : '排产重量未填'}</span>
+                      </button>
+                    ) : null}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function TimeReviewView({
+  cards,
+  onSelect,
+}: {
+  cards: ProductionScheduleCard[];
+  onSelect: (selection: SelectedOperation) => void;
+}) {
+  const items = useMemo(() => cards
+    .flatMap((card) => card.operations.map((operation) => ({ card, operation })))
+    .sort((left, right) =>
+      left.operation.plannedEndDate.localeCompare(right.operation.plannedEndDate) ||
+      left.card.planNumber.localeCompare(right.card.planNumber, 'zh-CN'),
+    ), [cards]);
+
+  return (
+    <div className="schedule-scroll">
+      <table className="schedule-review-table">
+        <thead><tr><th>计划单号</th><th>工序</th><th>计划时间</th><th>实际排产时间</th><th>实际时间</th><th>计划/排产用时</th><th>实际用时</th><th>对比结论</th><th>操作</th></tr></thead>
+        <tbody>
+          {items.map(({ card, operation }) => {
+            const comparison = getScheduleComparison(operation);
+            return (
+              <tr key={`${card.id}-${operation.operationCode}`}>
+                <td><strong>{card.planNumber}</strong><small>{card.productName} · {card.material || '未填材质'}</small></td>
+                <td><strong>{operation.operationName}</strong><small>{operation.department || '未填部门'}</small></td>
+                <td>{operation.plannedStartDate}<br />至 {operation.plannedEndDate}</td>
+                <td>{operation.progress.scheduledStartDate || '未排产'}<br />至 {operation.progress.scheduledEndDate || '-'}<small>排产重量：{operation.progress.scheduledQuantity !== '' ? `${operation.progress.scheduledQuantity} kg` : '未填写'}</small></td>
+                <td>{operation.progress.actualStartDate || '未登记'}<br />至 {operation.progress.actualEndDate || '-'}<small>累计产出：{operation.progress.completedQuantity !== '' ? `${operation.progress.completedQuantity} kg` : '未填写'}</small></td>
+                <td>{comparison.plannedDays} 天{comparison.scheduledDays !== null ? <small>排产：{comparison.scheduledDays} 天</small> : null}</td>
+                <td>{comparison.actualDays === null ? '-' : `${comparison.actualDays} 天`}</td>
+                <td><span className={`schedule-comparison-badge tone-${comparison.tone}`}>{comparison.label}</span>{comparison.cycleVarianceDays !== null ? <small>周期偏差：{comparison.cycleVarianceDays > 0 ? '+' : ''}{comparison.cycleVarianceDays} 天</small> : null}</td>
+                <td><button type="button" className="link-button" onClick={() => onSelect({ card, operation })}>{card.canMaintain ? '登记/复核' : '查看详情'}</button></td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function ProductionSchedulePage() {
+  const navigate = useNavigate();
+  const { pushToast } = useToast();
+  const defaultStart = dayjs().startOf('month').format('YYYY-MM-DD');
+  const defaultEnd = dayjs().endOf('month').format('YYYY-MM-DD');
+  const [draftFilters, setDraftFilters] = useState<ProductionScheduleFilters>({ startDate: defaultStart, endDate: defaultEnd, operationCode: '', keyword: '' });
+  const [filters, setFilters] = useState<ProductionScheduleFilters>(draftFilters);
+  const [overview, setOverview] = useState<ProductionScheduleOverview | null>(null);
+  const [view, setView] = useState<'timeline' | 'load' | 'review'>('timeline');
+  const [selected, setSelected] = useState<SelectedOperation | null>(null);
+  const [loadSelection, setLoadSelection] = useState<{ title: string; items: SelectedOperation[] } | null>(null);
+  const [progressDraft, setProgressDraft] = useState<ProductionOperationProgress>(emptyProgress);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const days = useMemo(() => buildDateRange(filters.startDate ?? '', filters.endDate ?? ''), [filters.endDate, filters.startDate]);
+  const comparisonSummary = useMemo(() => {
+    const operations = overview?.cards.flatMap((card) => card.operations) ?? [];
+    const comparisons = operations.map((operation) => ({ operation, comparison: getScheduleComparison(operation) }));
+    return {
+      onTime: comparisons.filter(({ operation, comparison }) => operation.progress.actualEndDate && comparison.tone === 'success').length,
+      delayed: comparisons.filter(({ comparison }) => comparison.tone === 'danger').length,
+      pending: comparisons.filter(({ comparison }) => comparison.tone === 'pending').length,
+    };
+  }, [overview]);
+
+  const load = async (nextFilters = filters) => {
+    setLoading(true);
+    try {
+      const response = await api.getProductionSchedule(nextFilters);
+      setOverview(response);
+      setSelected(null);
+      setLoadSelection(null);
+      setError('');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '生产排程加载失败。');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load(filters);
+    // Filters are applied explicitly by the search button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filters]);
+
+  const selectOperation = (selection: SelectedOperation) => {
+    setSelected(selection);
+    setProgressDraft({ ...selection.operation.progress });
+  };
+
+  const inspectLoad = (items: SelectedOperation[], title: string) => {
+    setLoadSelection({ title, items });
+    setSelected(null);
+  };
+
+  const applyFilters = () => {
+    const nextDays = buildDateRange(draftFilters.startDate ?? '', draftFilters.endDate ?? '');
+    if (nextDays.length === 0) {
+      setError('请选择有效的开始和结束日期。');
+      return;
+    }
+    if (dayjs(draftFilters.endDate).diff(dayjs(draftFilters.startDate), 'day') + 1 > MAX_RANGE_DAYS) {
+      setError(`单次最多查看 ${MAX_RANGE_DAYS} 天，请缩短日期范围。`);
+      return;
+    }
+    setError('');
+    setFilters({ ...draftFilters });
+  };
+
+  const saveProgress = async () => {
+    if (!selected?.card.canMaintain) {
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.updateProductionProgress({
+        cardId: selected.card.id,
+        operationCode: selected.operation.operationCode,
+        status: progressDraft.actualEndDate ? 'completed' : progressDraft.actualStartDate ? 'in_progress' : 'not_started',
+        scheduledQuantity: progressDraft.scheduledQuantity,
+        scheduledStartDate: progressDraft.scheduledStartDate,
+        scheduledEndDate: progressDraft.scheduledEndDate,
+        actualStartDate: progressDraft.actualStartDate,
+        actualEndDate: progressDraft.actualEndDate,
+        completedQuantity: progressDraft.completedQuantity,
+        note: progressDraft.note,
+      });
+      await load(filters);
+      pushToast({ tone: 'success', title: '生产进度已更新', description: `${selected.card.planNumber} · ${selected.operation.operationName}` });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '生产进度保存失败。');
+    } finally {
+      setSaving(false);
+    }
+  };
+  const selectedComparison = selected ? getScheduleComparison(selected.operation, progressDraft) : null;
+
+  return (
+    <div className="page production-schedule-page">
+      <header className="page__header schedule-page-header">
+        <div><p className="page__eyebrow">Production Schedule</p><h2>生产排程</h2><p>对照工艺卡计划、人工排产与现场实际时间，复核各工序执行偏差。</p></div>
+        <div className="schedule-legend"><span>同一工序同色</span><span>第一行：计划</span><span>第二行：排产</span><span>第三行：实际</span></div>
+      </header>
+
+      <section className="panel schedule-filter-panel">
+        <label className="field"><span>开始日期</span><input type="date" value={draftFilters.startDate} onChange={(event) => setDraftFilters({ ...draftFilters, startDate: event.target.value })} /></label>
+        <label className="field"><span>结束日期</span><input type="date" value={draftFilters.endDate} onChange={(event) => setDraftFilters({ ...draftFilters, endDate: event.target.value })} /></label>
+        <label className="field"><span>生产工序</span><select value={draftFilters.operationCode} onChange={(event) => setDraftFilters({ ...draftFilters, operationCode: event.target.value })}><option value="">全部工序</option>{overview?.operationOptions.map((operation) => <option value={operation.code} key={operation.code}>{operation.name}</option>)}</select></label>
+        <label className="field schedule-filter-keyword"><span>订单或产品</span><input value={draftFilters.keyword} placeholder="计划单号、客户、产品、材质" onChange={(event) => setDraftFilters({ ...draftFilters, keyword: event.target.value })} onKeyDown={(event) => event.key === 'Enter' && applyFilters()} /></label>
+        <button type="button" className="button button--primary" onClick={applyFilters}>查询排程</button>
+      </section>
+
+      {error ? <div className="state state--error">{error}</div> : null}
+
+      <section className="schedule-summary">
+        <article><span>已排工艺卡</span><strong>{overview?.totalCardCount ?? 0}</strong><small>当前有效批准版本</small></article>
+        <article><span>计划工序</span><strong>{overview?.totalOperationCount ?? 0}</strong><small>仅统计已填写时间</small></article>
+        <article><span>按期或提前</span><strong>{comparisonSummary.onTime}</strong><small>已填写实际完成时间</small></article>
+        <article className={comparisonSummary.delayed > 0 ? 'is-warning' : ''}><span>延期工序</span><strong>{comparisonSummary.delayed}</strong><small>已延期完成或正在延期</small></article>
+        <article className={comparisonSummary.pending > 0 ? 'is-warning' : ''}><span>待补实际数据</span><strong>{comparisonSummary.pending}</strong><small>尚不能形成复核结论</small></article>
+      </section>
+
+      <section className="panel schedule-board-panel">
+        <div className="panel__header schedule-board-header">
+          <div><h3>{view === 'timeline' ? '计划 / 排产 / 实际时间轴' : view === 'load' ? '工序每日负荷' : '工序时间复核'}</h3><span>{dayjs(filters.startDate).format('M月D日')} 至 {dayjs(filters.endDate).format('M月D日')}，未填写计划时间的工序不展示</span></div>
+          <div className="segmented-control"><button type="button" className={view === 'timeline' ? 'is-active' : ''} onClick={() => { setView('timeline'); setLoadSelection(null); }}>时间轴</button><button type="button" className={view === 'load' ? 'is-active' : ''} onClick={() => setView('load')}>工序负荷</button><button type="button" className={view === 'review' ? 'is-active' : ''} onClick={() => { setView('review'); setLoadSelection(null); }}>时间复核</button></div>
+        </div>
+        {loading ? <div className="state">正在整理已批准工艺卡...</div> : overview && overview.cards.length > 0 ? (
+          view === 'timeline'
+            ? <TimelineView cards={overview.cards} days={days} selected={selected} onSelect={selectOperation} onOpenCard={(cardId) => navigate(`/cards/${cardId}/print`)} />
+            : view === 'load'
+              ? <OperationLoadView cards={overview.cards} days={days} onInspect={inspectLoad} />
+              : <TimeReviewView cards={overview.cards} onSelect={selectOperation} />
+        ) : <div className="state">当前日期范围没有已批准工艺卡的排程数据。</div>}
+      </section>
+
+      {loadSelection ? (
+        <section className="panel schedule-load-detail">
+          <div className="panel__header"><div><h3>{loadSelection.title}</h3><span>共 {loadSelection.items.length} 道在排工序，选择一项登记实际进度</span></div><button type="button" className="button button--ghost button--small" onClick={() => setLoadSelection(null)}>收起</button></div>
+          <div className="schedule-load-detail__items">
+            {loadSelection.items.map((item) => (
+              <button type="button" key={`${item.card.id}-${item.operation.operationCode}`} onClick={() => selectOperation(item)}>
+                <span><strong>{item.card.planNumber}</strong><em>{getScheduleComparison(item.operation).label}</em></span>
+                <b>{item.operation.operationName}</b>
+                <small>{item.card.productName} · {item.card.material || '未填材质'} · {item.operation.department || '未填部门'} · 排产：{item.operation.progress.scheduledQuantity !== '' ? `${item.operation.progress.scheduledQuantity}kg` : '未填写'}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {selected ? (
+        <section className="panel schedule-progress-panel">
+          <div className="panel__header"><div><h3>排产与实际进度登记</h3><span>{selected.card.planNumber} · {selected.card.productName} · {selected.operation.operationName}</span></div><button type="button" className="button button--ghost button--small" onClick={() => navigate(`/cards/${selected.card.id}/print`)}>查看工艺卡</button></div>
+          <div className="schedule-progress-context"><span>生产部门<strong>{selected.operation.department || '未填写'}</strong></span><span>计划区间<strong>{selected.operation.plannedStartDate || '-'} 至 {selected.operation.plannedEndDate || '-'}</strong></span>{selected.operation.hasDateIssue ? <em>工序交付日期早于前序工序，已按单日显示，请核对。</em> : null}</div>
+          {selectedComparison ? (
+            <div className={`schedule-comparison comparison-${selectedComparison.tone}`}>
+              <div><span>系统复核结论</span><strong>{selectedComparison.label}</strong></div>
+              <dl><div><dt>原计划用时</dt><dd>{selectedComparison.plannedDays} 天</dd></div><div><dt>实际排产用时</dt><dd>{selectedComparison.scheduledDays === null ? '待排产' : `${selectedComparison.scheduledDays} 天`}</dd></div><div><dt>实际用时</dt><dd>{selectedComparison.actualDays === null ? '待补充' : `${selectedComparison.actualDays} 天`}</dd></div><div><dt>较{selectedComparison.baselineLabel}周期偏差</dt><dd>{selectedComparison.cycleVarianceDays === null ? '-' : `${selectedComparison.cycleVarianceDays > 0 ? '+' : ''}${selectedComparison.cycleVarianceDays} 天`}</dd></div></dl>
+            </div>
+          ) : null}
+          {!selected.card.canMaintain ? <div className="schedule-entry-groups schedule-entry-groups--readonly">
+            <section className="schedule-entry-group"><h4>原定计划</h4><p>{selected.operation.plannedStartDate} 至 {selected.operation.plannedEndDate}</p></section>
+            <section className="schedule-entry-group"><h4>实际排产</h4><p>{progressDraft.scheduledStartDate || '未排产'} 至 {progressDraft.scheduledEndDate || '-'}</p><strong>排产重量：{progressDraft.scheduledQuantity !== '' ? `${progressDraft.scheduledQuantity} kg` : '未填写'}</strong></section>
+            <section className="schedule-entry-group"><h4>实际生产</h4><p>{progressDraft.actualStartDate || '未登记'} 至 {progressDraft.actualEndDate || '-'}</p><strong>累计产出：{progressDraft.completedQuantity !== '' ? `${progressDraft.completedQuantity} kg` : '未填写'}</strong></section>
+            <p style={{ whiteSpace: 'pre-wrap' }}>说明：{progressDraft.note || '无'}。管理员或具有编制角色的账号负责维护。</p>
+          </div> : <>
+          <div className="schedule-entry-groups">
+<section className="schedule-entry-group"><h4>实际排产</h4><p>填写本工序安排的时间和重量</p><div className="schedule-entry-fields">
+<label className="field"><span>实际排产开始日期</span><input type="date" value={progressDraft.scheduledStartDate} onChange={(event) => setProgressDraft({ ...progressDraft, scheduledStartDate: event.target.value })} /></label>
+<label className="field"><span>实际排产结束日期</span><input type="date" value={progressDraft.scheduledEndDate} onChange={(event) => setProgressDraft({ ...progressDraft, scheduledEndDate: event.target.value })} /></label>
+<label className="field"><span>实际排产重量（kg）</span><input type="number" min="0" step="any" value={progressDraft.scheduledQuantity} onChange={(event) => setProgressDraft({ ...progressDraft, scheduledQuantity: event.target.value })} /></label></div></section>
+<section className="schedule-entry-group"><h4>实际生产</h4><p>填写现场实际发生的时间和累计产出重量</p><div className="schedule-entry-fields">
+<label className="field"><span>实际生产开始日期</span><input type="date" value={progressDraft.actualStartDate} onChange={(event) => setProgressDraft({ ...progressDraft, actualStartDate: event.target.value })} /></label>
+<label className="field"><span>实际生产结束日期</span><input type="date" value={progressDraft.actualEndDate} onChange={(event) => setProgressDraft({ ...progressDraft, actualEndDate: event.target.value })} /></label>
+<label className="field"><span>实际生产重量（kg）</span><input type="number" min="0" step="any" value={progressDraft.completedQuantity} onChange={(event) => setProgressDraft({ ...progressDraft, completedQuantity: event.target.value })} /></label></div></section>
+          </div>
+          <label className="field"><span>补充说明</span><textarea value={progressDraft.note} placeholder="调整排产原因、累计产出重量说明等" onChange={(event) => setProgressDraft({ ...progressDraft, note: event.target.value })} /></label>
+          <div className="toolbar toolbar--end"><button type="button" className="button button--primary" disabled={saving} onClick={() => void saveProgress()}>{saving ? '保存中...' : '保存排产与实际记录'}</button></div>
+          </>}
+          {selected.operation.progress.updatedAt ? <p className="schedule-progress-updated">上次更新：{selected.operation.progress.updatedByName || '-'} · {new Date(selected.operation.progress.updatedAt).toLocaleString('zh-CN')}</p> : null}
+        </section>
+      ) : null}
+    </div>
+  );
+}

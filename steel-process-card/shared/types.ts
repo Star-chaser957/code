@@ -217,6 +217,53 @@ export type DepartmentOption = {
   sortOrder: number;
 };
 
+export type HeatTreatmentRecipeStep = {
+  stepType: string;
+  processText: string;
+};
+
+export type HeatTreatmentRecipe = {
+  id: string;
+  library: {
+    name: string;
+    sourceType: 'reference' | 'enterprise' | 'experience';
+    sourceReference: string;
+    sourceRecipeId: string;
+    sourceRevision: number;
+    equipment: string;
+    revision: number;
+    changeReason: string;
+  };
+  standardNo: string;
+  standardVersion: string;
+  standardName: string;
+  category: string;
+  materialCode: string;
+  materialGrade: string;
+  materialAlias: string;
+  groupName: string;
+  applicability: string;
+  note: string;
+  performanceSummary: string;
+  steps: HeatTreatmentRecipeStep[];
+  isActive: boolean;
+  sourceRow: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type HeatTreatmentRecipeUpdateRequest = Omit<
+  HeatTreatmentRecipe,
+  'id' | 'createdAt' | 'updatedAt' | 'sourceRow'
+>;
+
+export type HeatTreatmentImportSummary = {
+  importedCount: number;
+  standardCount: number;
+  materialCount: number;
+  skippedCount: number;
+};
+
 export type BatchExportRequest = {
   ids: string[];
 };
@@ -422,6 +469,94 @@ export type ProductionPlanCardSummary = {
 
 export type ProductionPlanCardRelations = {
   linked: ProductionPlanCardSummary[];
+};
+
+export type ProductionProgressStatus =
+  | 'not_started'
+  | 'in_progress'
+  | 'completed'
+  | 'paused'
+  | 'delayed';
+
+export type ProductionOperationProgress = {
+  status: ProductionProgressStatus;
+  scheduledQuantity: string;
+  scheduledStartDate: string;
+  scheduledEndDate: string;
+  actualStartDate: string;
+  actualEndDate: string;
+  completedQuantity: string;
+  note: string;
+  updatedByName: string;
+  updatedAt: string;
+};
+
+export type ProductionScheduleOperation = {
+  cardId: string;
+  businessCardId: string;
+  operationCode: string;
+  operationName: string;
+  department: string;
+  sortOrder: number;
+  plannedStartDate: string;
+  plannedEndDate: string;
+  hasDateIssue: boolean;
+  progress: ProductionOperationProgress;
+};
+
+export type ProductionScheduleCard = {
+  canMaintain: boolean;
+  id: string;
+  businessCardId: string;
+  planNumber: string;
+  customerCode: string;
+  productName: string;
+  material: string;
+  specification: string;
+  quantity: string;
+  quantityKg: number;
+  orderDate: string;
+  deliveryDate: string;
+  versionNo: number;
+  operations: ProductionScheduleOperation[];
+};
+
+export type ProductionScheduleOverview = {
+  cards: ProductionScheduleCard[];
+  operationOptions: Array<{
+    code: string;
+    name: string;
+  }>;
+  totalCardCount: number;
+  totalOperationCount: number;
+};
+
+export type ProductionScheduleFilters = {
+  startDate?: string;
+  endDate?: string;
+  operationCode?: string;
+  keyword?: string;
+};
+
+export type ProductionProgressUpdateRequest = {
+  cardId: string;
+  operationCode: string;
+  status: ProductionProgressStatus;
+  scheduledQuantity: string;
+  scheduledStartDate: string;
+  scheduledEndDate: string;
+  actualStartDate: string;
+  actualEndDate: string;
+  completedQuantity: string;
+  note: string;
+};
+
+export const PRODUCTION_PROGRESS_STATUS_LABELS: Record<ProductionProgressStatus, string> = {
+  not_started: '未开始',
+  in_progress: '进行中',
+  completed: '已完成',
+  paused: '暂停',
+  delayed: '延期',
 };
 
 export const FIXED_REMARK = '特性符号：关键特性S，重要特性■，过程特性△。';

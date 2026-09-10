@@ -27,6 +27,9 @@ import type {
   DashboardTaskSummary,
   DashboardTrendPoint,
   DepartmentOption,
+  HeatTreatmentImportSummary,
+  HeatTreatmentRecipe,
+  HeatTreatmentRecipeUpdateRequest,
   LoginResponse,
   NotificationItem,
   NotificationOverview,
@@ -37,6 +40,11 @@ import type {
   ProcessCardPayload,
   ProcessCardRevisionDiff,
   ProcessCardRevisionRequest,
+  ProductionProgressUpdateRequest,
+  ProductionScheduleCard,
+  ProductionScheduleFilters,
+  ProductionScheduleOperation,
+  ProductionScheduleOverview,
   ProductionPlanAttachment,
   ProductionPlanCardRelations,
   ProductionPlanCardSummary,
@@ -51,6 +59,7 @@ import type {
   WorkflowRole,
   WorkflowStep,
 } from '../../shared/types';
+import type { ImportedHeatTreatmentRecipe } from '../services/heat-treatment-import';
 import {
   APPROVAL_ACTION_LABELS,
   APPROVAL_ACTION_COMMENT_REQUIRED,
@@ -128,6 +137,37 @@ const departmentOptionSchema = z.object({
 
 const departmentOptionListSchema = z.array(departmentOptionSchema);
 
+const heatTreatmentRecipeUpdateSchema = z.object({
+  library: z.object({
+    name: z.string().trim().min(1, '请填写工艺名称。'),
+    sourceType: z.enum(['reference', 'enterprise', 'experience']),
+    sourceReference: z.string().trim(),
+    sourceRecipeId: z.string(),
+    sourceRevision: z.number().int().nonnegative(),
+    equipment: z.string().trim(),
+    revision: z.number().int().positive(),
+    changeReason: z.string().trim().min(2, '请填写新增或修改原因。'),
+  }),
+  standardNo: z.string().trim(),
+  standardVersion: z.string().trim(),
+  standardName: z.string().trim(),
+  category: z.string().trim(),
+  materialCode: z.string().trim(),
+  materialGrade: z.string().trim(),
+  materialAlias: z.string().trim(),
+  groupName: z.string().trim(),
+  applicability: z.string().trim(),
+  note: z.string().trim(),
+  performanceSummary: z.string().trim(),
+  steps: z.array(
+    z.object({
+      stepType: z.string().trim().min(1),
+      processText: z.string().trim().min(1),
+    }),
+  ).min(1),
+  isActive: z.boolean(),
+});
+
 const userAccountCreateSchema = z.object({
   username: z.string().trim().min(3),
   displayName: z.string().trim().min(1),
@@ -180,6 +220,19 @@ const approvalActionSchema = z.object({
 const processCardRevisionSchema = z.object({
   reason: z.string().trim().min(2, '请填写明确的修订原因。'),
   effectiveScope: z.string().trim().min(2, '请填写修订生效范围。'),
+});
+
+const productionProgressUpdateSchema = z.object({
+  cardId: z.string().trim().min(1),
+  operationCode: z.string().trim().min(1),
+  status: z.enum(['not_started', 'in_progress', 'completed', 'paused', 'delayed']),
+  scheduledQuantity: z.string().trim().refine((value) => value === '' || (/^\d+(\.\d+)?$/.test(value) && Number.isFinite(Number(value))), '排产重量请输入非负数。').default(''),
+  scheduledStartDate: z.string().trim(),
+  scheduledEndDate: z.string().trim(),
+  actualStartDate: z.string().trim(),
+  actualEndDate: z.string().trim(),
+  completedQuantity: z.string().trim().refine((value) => value === '' || (/^\d+(\.\d+)?$/.test(value) && Number.isFinite(Number(value))), '实际重量请输入非负数。'),
+  note: z.string().trim(),
 });
 
 const mainInfoFieldLabels = new Map(
@@ -275,6 +328,42 @@ type DetailRow = {
   params_json: string;
 };
 
+type ProductionScheduleRow = {
+  prepared_user_id: string;
+  card_id: string;
+  source_card_id: string;
+  plan_number: string;
+  customer_code: string;
+  product_name: string;
+  material: string;
+  specification: string;
+  quantity: string;
+  order_date: string;
+  delivery_date: string;
+  version_no: number;
+  operation_code: string;
+  operation_name: string;
+  custom_name: string;
+  department: string;
+  sort_order: number;
+  delivery_time: string;
+};
+
+type ProductionProgressRow = {
+  business_card_id: string;
+  operation_code: string;
+  status: ProductionScheduleOperation['progress']['status'];
+  scheduled_quantity: string;
+  scheduled_start_date: string;
+  scheduled_end_date: string;
+  actual_start_date: string;
+  actual_end_date: string;
+  completed_quantity: string;
+  note: string;
+  updated_by_name: string;
+  updated_at: string;
+};
+
 type DepartmentOptionRow = {
   id: string;
   label: string;
@@ -328,6 +417,27 @@ type NotificationReadRow = {
   notification_id: string;
 };
 
+type HeatTreatmentRecipeRow = {
+  id: string;
+  library_json: string;
+  standard_no: string;
+  standard_version: string;
+  standard_name: string;
+  category: string;
+  material_code: string;
+  material_grade: string;
+  material_alias: string;
+  group_name: string;
+  applicability: string;
+  note: string;
+  performance_summary: string;
+  steps_json: string;
+  is_active: number;
+  source_row: number;
+  created_at: string;
+  updated_at: string;
+};
+
 type ProductionPlanDocumentRow = {
   id: string;
   plan_number: string;
@@ -360,6 +470,16 @@ const WORKFLOW_ROLE_ORDER: WorkflowRole[] = ['prepare', 'confirm', 'review', 'ap
 
 const csvToArray = (value?: string) =>
   value ? value.split(',').map((item) => item.trim()).filter(Boolean) : [];
+
+const normalizeScheduleDate = (value?: string) => {
+  const parsed = dayjs(value?.trim());
+  return value?.trim() && parsed.isValid() ? parsed.format('YYYY-MM-DD') : '';
+};
+
+const parseQuantityNumber = (value: string) => {
+  const matched = value.replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
+  return matched ? Number(matched[0]) : 0;
+};
 
 const hasMeaningfulOperationContent = (operation: CardOperation) =>
   operation.enabled ||
@@ -442,6 +562,32 @@ const toAuditLog = (row: AuditLogRow): AuditLogEntry => ({
   changes: JSON.parse(row.changes_json) as AuditLogChange[],
   ipAddress: row.ip_address,
   createdAt: row.created_at,
+});
+
+const toHeatTreatmentRecipe = (row: HeatTreatmentRecipeRow): HeatTreatmentRecipe => ({
+  id: row.id,
+  library: {
+    name: `${row.material_grade || row.material_code || row.material_alias} 热处理工艺`,
+    sourceType: 'reference', sourceReference: '', sourceRecipeId: '', sourceRevision: 0,
+    equipment: '', revision: 1, changeReason: '初始导入',
+    ...JSON.parse(row.library_json || '{}'),
+  },
+  standardNo: row.standard_no,
+  standardVersion: row.standard_version,
+  standardName: row.standard_name,
+  category: row.category,
+  materialCode: row.material_code,
+  materialGrade: row.material_grade,
+  materialAlias: row.material_alias,
+  groupName: row.group_name,
+  applicability: row.applicability,
+  note: row.note,
+  performanceSummary: row.performance_summary,
+  steps: JSON.parse(row.steps_json) as HeatTreatmentRecipe['steps'],
+  isActive: Boolean(row.is_active),
+  sourceRow: row.source_row,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
 });
 
 const todayString = () => new Date().toISOString().slice(0, 10);
@@ -898,6 +1044,9 @@ export class ProcessCardRepository {
 
   private ensureSystemSchema() {
     this.ensureColumn('users', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('production_operation_progress', 'scheduled_quantity', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('production_operation_progress', 'scheduled_start_date', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('production_operation_progress', 'scheduled_end_date', "TEXT NOT NULL DEFAULT ''");
     this.sqlite.exec(`
       CREATE TABLE IF NOT EXISTS audit_logs (
         id TEXT PRIMARY KEY,
@@ -927,7 +1076,40 @@ export class ProcessCardRepository {
         PRIMARY KEY (user_id, notification_id)
       );
       CREATE INDEX IF NOT EXISTS idx_notification_reads_user_id ON notification_reads (user_id);
+
+      CREATE TABLE IF NOT EXISTS heat_treatment_recipes (
+        id TEXT PRIMARY KEY,
+        standard_no TEXT NOT NULL DEFAULT '',
+        standard_version TEXT NOT NULL DEFAULT '',
+        standard_name TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT '',
+        material_code TEXT NOT NULL DEFAULT '',
+        material_grade TEXT NOT NULL DEFAULT '',
+        material_alias TEXT NOT NULL DEFAULT '',
+        group_name TEXT NOT NULL DEFAULT '',
+        applicability TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        performance_summary TEXT NOT NULL DEFAULT '',
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        source_row INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_heat_treatment_standard ON heat_treatment_recipes (standard_no, standard_version);
+      CREATE INDEX IF NOT EXISTS idx_heat_treatment_material_code ON heat_treatment_recipes (material_code);
+      CREATE INDEX IF NOT EXISTS idx_heat_treatment_material_grade ON heat_treatment_recipes (material_grade);
+      CREATE INDEX IF NOT EXISTS idx_heat_treatment_active ON heat_treatment_recipes (is_active);
+      CREATE TABLE IF NOT EXISTS heat_treatment_recipe_versions (
+        recipe_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        changed_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (recipe_id, revision)
+      );
     `);
+    this.ensureColumn('heat_treatment_recipes', 'library_json', "TEXT NOT NULL DEFAULT '{}'");
   }
 
   private validateProcessCardRequiredFields(payload: {
@@ -2334,6 +2516,244 @@ export class ProcessCardRepository {
     return this.getDepartmentOptions();
   }
 
+  listHeatTreatmentRecipes(filters: {
+    keyword?: string;
+    material?: string;
+    standardNo?: string;
+    includeInactive?: boolean;
+  } = {}): HeatTreatmentRecipe[] {
+    const conditions: string[] = [];
+    const parameters: Array<string | number> = [];
+    const addLike = (columns: string[], value?: string) => {
+      const keywords = value?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      if (keywords.length === 0) {
+        return;
+      }
+      keywords.forEach((keyword) => {
+        conditions.push(`(${columns.map((column) => `LOWER(${column}) LIKE ?`).join(' OR ')})`);
+        columns.forEach(() => parameters.push(`%${keyword}%`));
+      });
+    };
+
+    if (!filters.includeInactive) {
+      conditions.push('is_active = 1');
+    }
+    addLike(
+      ['standard_no', 'standard_name', 'material_code', 'material_grade', 'material_alias', 'group_name', 'category', 'library_json'],
+      filters.keyword,
+    );
+    addLike(['material_code', 'material_grade', 'material_alias'], filters.material);
+    addLike(['standard_no'], filters.standardNo);
+
+    const rows = this.sqlite.query<HeatTreatmentRecipeRow>(
+      `
+        SELECT *
+        FROM heat_treatment_recipes
+        ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
+        ORDER BY standard_no ASC, standard_version DESC, material_grade ASC, material_code ASC, group_name ASC, source_row ASC
+      `,
+      parameters,
+    );
+    return rows.map(toHeatTreatmentRecipe);
+  }
+
+  async replaceHeatTreatmentRecipes(
+    imported: ImportedHeatTreatmentRecipe[],
+    actor: AuthUser,
+    ipAddress = '',
+  ): Promise<HeatTreatmentImportSummary> {
+    const now = new Date().toISOString();
+    const beforeCount = this.sqlite.query<{ count: number }>(
+      'SELECT COUNT(*) AS count FROM heat_treatment_recipes',
+    )[0]?.count ?? 0;
+
+    const fingerprint = (item: ImportedHeatTreatmentRecipe) => JSON.stringify([
+      item.standardNo, item.standardVersion, item.standardName, item.category,
+      item.materialCode, item.materialGrade, item.materialAlias, item.groupName,
+      item.applicability, item.note, item.performanceSummary, item.steps,
+    ]);
+    const known = new Set(this.listHeatTreatmentRecipes({ includeInactive: true })
+      .filter((item) => item.library.sourceType === 'reference').map(fingerprint));
+    let added = 0;
+    this.sqlite.transaction(() => {
+      imported.forEach((item) => {
+        const key = fingerprint(item);
+        if (known.has(key)) return;
+        known.add(key);
+        added += 1;
+        this.sqlite.run(
+          `
+            INSERT INTO heat_treatment_recipes
+            (id, standard_no, standard_version, standard_name, category, material_code, material_grade, material_alias,
+             group_name, applicability, note, performance_summary, steps_json, is_active, source_row, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+          [
+            randomUUID(),
+            item.standardNo,
+            item.standardVersion,
+            item.standardName,
+            item.category,
+            item.materialCode,
+            item.materialGrade,
+            item.materialAlias,
+            item.groupName,
+            item.applicability,
+            item.note,
+            item.performanceSummary,
+            JSON.stringify(item.steps),
+            1,
+            item.sourceRow,
+            now,
+            now,
+          ],
+        );
+      });
+
+      this.writeAuditLog({
+        category: 'dictionary',
+        entityType: 'heat_treatment_recipes',
+        action: 'import',
+        actor,
+        summary: '导入热处理标准工艺字典',
+        detailText: `原有 ${beforeCount} 条，追加 ${added} 条，跳过重复 ${imported.length - added} 条。`,
+        changes: [{ field: '热处理标准工艺数量', before: String(beforeCount), after: String(Number(beforeCount) + added) }],
+        ipAddress,
+      });
+    });
+
+    await this.sqlite.persist();
+    const materials = new Set(
+      imported.map((item) => item.materialGrade || item.materialCode || item.materialAlias).filter(Boolean),
+    );
+    return {
+      importedCount: added,
+      standardCount: new Set(imported.map((item) => `${item.standardNo}|${item.standardVersion}`)).size,
+      materialCount: materials.size,
+      skippedCount: imported.length - added,
+    };
+  }
+
+  async updateHeatTreatmentRecipe(
+    id: string,
+    input: HeatTreatmentRecipeUpdateRequest,
+    actor: AuthUser,
+    ipAddress = '',
+  ) {
+    const item = heatTreatmentRecipeUpdateSchema.parse(input);
+    if (!(item.materialCode || item.materialGrade || item.materialAlias)) {
+      throw new Error('至少填写一个材料标识。');
+    }
+    if (item.library.sourceType === 'reference' && !item.standardNo && !item.library.sourceReference) {
+      throw new Error('参考资料需要填写标准号或书名/来源。');
+    }
+    const before = this.listHeatTreatmentRecipes({ includeInactive: true }).find((recipe) => recipe.id === id);
+    if (id && !before) {
+      throw new Error('热处理标准工艺不存在。');
+    }
+    if (before?.library.sourceType === 'reference') {
+      throw new Error('标准/书本资料不可修改，请复制为企业工艺后编辑。');
+    }
+    if (before && item.library.sourceType !== before.library.sourceType) {
+      throw new Error('已有工艺的来源类型不可更改。');
+    }
+    if (before && before.library.revision !== item.library.revision) {
+      throw new Error('此工艺已被其他人修改，请刷新后再保存。');
+    }
+    const source = item.library.sourceRecipeId
+      ? this.listHeatTreatmentRecipes({ includeInactive: true }).find((recipe) => recipe.id === item.library.sourceRecipeId)
+      : null;
+    if (!before && item.library.sourceRecipeId && (!source || source.library.revision !== item.library.sourceRevision)) {
+      throw new Error('来源工艺已变化，请重新复制最新版本。');
+    }
+    id = id || randomUUID();
+    const library = { ...item.library, revision: before ? before.library.revision + 1 : 1,
+      sourceRecipeId: before?.library.sourceRecipeId ?? item.library.sourceRecipeId,
+      sourceRevision: before?.library.sourceRevision ?? item.library.sourceRevision };
+    const now = new Date().toISOString();
+    this.sqlite.transaction(() => {
+      if (before) {
+        this.sqlite.run(`INSERT INTO heat_treatment_recipe_versions
+          (recipe_id, revision, snapshot_json, changed_by, created_at) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (recipe_id, revision) DO NOTHING`,
+          [id, before.library.revision, JSON.stringify(before), '历史版本', before.updatedAt]);
+      } else {
+        this.sqlite.run('INSERT INTO heat_treatment_recipes (id, created_at, updated_at) VALUES (?, ?, ?)', [id, now, now]);
+      }
+      this.sqlite.run(
+        `
+          UPDATE heat_treatment_recipes
+          SET standard_no = ?, standard_version = ?, standard_name = ?, category = ?, material_code = ?, material_grade = ?,
+              material_alias = ?, group_name = ?, applicability = ?, note = ?, performance_summary = ?, steps_json = ?,
+              is_active = ?, updated_at = ?, library_json = ?
+          WHERE id = ?
+        `,
+        [
+          item.standardNo,
+          item.standardVersion,
+          item.standardName,
+          item.category,
+          item.materialCode,
+          item.materialGrade,
+          item.materialAlias,
+          item.groupName,
+          item.applicability,
+          item.note,
+          item.performanceSummary,
+          JSON.stringify(item.steps),
+          item.isActive ? 1 : 0,
+          now,
+          JSON.stringify(library),
+          id,
+        ],
+      );
+      this.writeAuditLog({
+        category: 'dictionary',
+        entityType: 'heat_treatment_recipes',
+        entityId: id,
+        action: 'update',
+        actor,
+        summary: `更新热处理标准工艺：${item.materialGrade || item.materialCode || item.materialAlias}`,
+        detailText: `${item.standardNo} ${item.standardVersion}；${item.groupName || '无组别'}`,
+        changes: [
+          { field: '版本及原因', before: String(before?.library.revision ?? 0), after: `V${library.revision} ${library.changeReason}` },
+          { field: '启用状态', before: before?.isActive ? '启用' : '停用', after: item.isActive ? '启用' : '停用' },
+          { field: '工艺步骤', before: before?.steps.map((step) => `${step.stepType}:${step.processText}`).join('；') ?? '', after: item.steps.map((step) => `${step.stepType}:${step.processText}`).join('；') },
+        ],
+        ipAddress,
+      });
+      const snapshot = this.listHeatTreatmentRecipes({ includeInactive: true }).find((recipe) => recipe.id === id);
+      this.sqlite.run(`INSERT INTO heat_treatment_recipe_versions
+        (recipe_id, revision, snapshot_json, changed_by, created_at) VALUES (?, ?, ?, ?, ?)`,
+        [id, library.revision, JSON.stringify(snapshot), actor.displayName, now]);
+    });
+    await this.sqlite.persist();
+    return this.listHeatTreatmentRecipes({ includeInactive: true }).find((recipe) => recipe.id === id) ?? null;
+  }
+
+  getHeatTreatmentRecipeVersions(id: string) {
+    const versions = this.sqlite.query<{ snapshot_json: string; changed_by: string; created_at: string }>(
+      'SELECT snapshot_json, changed_by, created_at FROM heat_treatment_recipe_versions WHERE recipe_id = ? ORDER BY revision DESC', [id],
+    ).map((row) => ({ item: JSON.parse(row.snapshot_json) as HeatTreatmentRecipe, changedBy: row.changed_by, createdAt: row.created_at }));
+    if (versions.length) return versions;
+    const current = this.listHeatTreatmentRecipes({ includeInactive: true }).find((item) => item.id === id);
+    return current ? [{ item: current, changedBy: '初始资料', createdAt: current.createdAt }] : [];
+  }
+
+  async setHeatTreatmentRecipeActive(id: string, active: boolean, actor: AuthUser, ipAddress = '') {
+    const before = this.listHeatTreatmentRecipes({ includeInactive: true }).find((item) => item.id === id);
+    if (!before) throw new Error('工艺不存在。');
+    this.sqlite.transaction(() => {
+      this.sqlite.run('UPDATE heat_treatment_recipes SET is_active = ?, updated_at = ? WHERE id = ?',
+        [active ? 1 : 0, new Date().toISOString(), id]);
+      this.writeAuditLog({ category: 'dictionary', entityType: 'heat_treatment_recipes', entityId: id,
+        action: 'set_active', actor, summary: `${active ? '启用' : '停用'}热处理工艺：${before.library.name}`,
+        changes: [{ field: '使用状态', before: before.isActive ? '启用' : '停用', after: active ? '启用' : '停用' }], ipAddress });
+    });
+    await this.sqlite.persist();
+    return { success: true };
+  }
+
   async getUsers(): Promise<UserSummary[]> {
     const rows = this.sqlite.query<UserRow>(
       `
@@ -3121,6 +3541,275 @@ export class ProcessCardRepository {
       approvalLogs,
       viewer,
     );
+  }
+
+  getProductionSchedule(filters: ProductionScheduleFilters = {}, viewer?: AuthUser): ProductionScheduleOverview {
+    const rows = this.sqlite.query<ProductionScheduleRow>(
+      `
+        SELECT
+          c.id AS card_id,
+          COALESCE(NULLIF(origin.created_by_user_id, ''), c.created_by_user_id) AS prepared_user_id,
+          c.source_card_id,
+          c.plan_number,
+          c.customer_code,
+          c.product_name,
+          c.material,
+          c.specification,
+          c.quantity,
+          c.order_date,
+          c.delivery_date,
+          c.version_no,
+          co.operation_code,
+          od.name AS operation_name,
+          co.custom_name,
+          co.department,
+          co.sort_order,
+          co.delivery_time
+        FROM process_cards c
+        LEFT JOIN process_cards origin ON origin.id = c.source_card_id
+        JOIN card_operations co ON co.card_id = c.id AND co.enabled = 1
+        JOIN operation_definitions od ON od.code = co.operation_code
+        WHERE c.status = 'approved'
+        ORDER BY c.delivery_date ASC, c.plan_number ASC, co.sort_order ASC
+      `,
+    );
+    const progressRows = this.sqlite.query<ProductionProgressRow>(
+      `
+SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_start_date, scheduled_end_date,
+               actual_start_date, actual_end_date,
+               completed_quantity, note, updated_by_name, updated_at
+        FROM production_operation_progress
+      `,
+    );
+    const progressMap = new Map(
+      progressRows.map((row) => [`${row.business_card_id}\u0000${row.operation_code}`, row]),
+    );
+    const keyword = filters.keyword?.trim().toLowerCase() ?? '';
+    const operationCode = filters.operationCode?.trim() ?? '';
+    const rangeStart = normalizeScheduleDate(filters.startDate);
+    const rangeEnd = normalizeScheduleDate(filters.endDate);
+    const operationOptions = Array.from(new Map(
+      rows.map((row) => [
+        row.operation_code,
+        { code: row.operation_code, name: row.operation_name, sortOrder: Number(row.sort_order) },
+      ]),
+    ).values())
+      .sort((left, right) => left.sortOrder - right.sortOrder)
+      .map(({ code, name }) => ({ code, name }));
+    const grouped = new Map<string, ProductionScheduleCard>();
+    const scheduleCursor = new Map<string, string>();
+    const operationIndexes = new Map<string, number>();
+
+    rows.forEach((row) => {
+      const operationIndex = operationIndexes.get(row.card_id) ?? 0;
+      const plannedEndDate = normalizeScheduleDate(row.delivery_time);
+      const previousEnd = scheduleCursor.get(row.card_id) || normalizeScheduleDate(row.order_date);
+      let plannedStartDate = '';
+      let hasDateIssue = false;
+      if (plannedEndDate) {
+        plannedStartDate = previousEnd
+          ? dayjs(previousEnd).add(operationIndex > 0 ? 1 : 0, 'day').format('YYYY-MM-DD')
+          : plannedEndDate;
+        if (dayjs(plannedStartDate).isAfter(plannedEndDate, 'day')) {
+          plannedStartDate = plannedEndDate;
+          hasDateIssue = true;
+        }
+        scheduleCursor.set(row.card_id, plannedEndDate);
+      }
+      operationIndexes.set(row.card_id, operationIndex + 1);
+
+      const searchable = [row.plan_number, row.customer_code, row.product_name, row.material, row.specification]
+        .join(' ')
+        .toLowerCase();
+      if (keyword && !searchable.includes(keyword)) {
+        return;
+      }
+      if (operationCode && row.operation_code !== operationCode) {
+        return;
+      }
+      if (!plannedEndDate) {
+        return;
+      }
+
+      const businessCardId = row.source_card_id || row.card_id;
+      const savedProgress = progressMap.get(`${businessCardId}\u0000${row.operation_code}`);
+      let card = grouped.get(row.card_id);
+      if (!card) {
+        card = {
+          canMaintain: hasWorkflowRole(viewer, 'prepare'),
+          id: row.card_id,
+          businessCardId,
+          planNumber: row.plan_number,
+          customerCode: row.customer_code,
+          productName: row.product_name,
+          material: row.material,
+          specification: row.specification,
+          quantity: row.quantity,
+          quantityKg: parseQuantityNumber(row.quantity),
+          orderDate: normalizeScheduleDate(row.order_date),
+          deliveryDate: normalizeScheduleDate(row.delivery_date),
+          versionNo: Number(row.version_no),
+          operations: [],
+        };
+        grouped.set(row.card_id, card);
+      }
+
+      const ranges = [
+        [plannedStartDate, plannedEndDate],
+        [savedProgress?.scheduled_start_date ?? '', savedProgress?.scheduled_end_date ?? ''],
+        [
+          savedProgress?.actual_start_date ?? '',
+          savedProgress?.actual_end_date || (savedProgress?.actual_start_date ? dayjs().format('YYYY-MM-DD') : ''),
+        ],
+      ].filter(([start, end]) => start && end);
+      const overlapsRange = ranges.some(([start, end]) =>
+        (!rangeStart || !dayjs(end).isBefore(rangeStart, 'day')) &&
+        (!rangeEnd || !dayjs(start).isAfter(rangeEnd, 'day')),
+      );
+      if (!overlapsRange) {
+        return;
+      }
+
+      card.operations.push({
+        cardId: row.card_id,
+        businessCardId,
+        operationCode: row.operation_code,
+        operationName: row.custom_name || row.operation_name,
+        department: row.department,
+        sortOrder: Number(row.sort_order),
+        plannedStartDate,
+        plannedEndDate,
+        hasDateIssue,
+        progress: {
+          status: savedProgress?.status ?? 'not_started',
+          scheduledQuantity: savedProgress?.scheduled_quantity ?? '',
+          scheduledStartDate: savedProgress?.scheduled_start_date ?? '',
+          scheduledEndDate: savedProgress?.scheduled_end_date ?? '',
+          actualStartDate: savedProgress?.actual_start_date ?? '',
+          actualEndDate: savedProgress?.actual_end_date ?? '',
+          completedQuantity: savedProgress?.completed_quantity ?? '',
+          note: savedProgress?.note ?? '',
+          updatedByName: savedProgress?.updated_by_name ?? '',
+          updatedAt: savedProgress?.updated_at ?? '',
+        },
+      });
+    });
+
+    const cards = Array.from(grouped.values()).filter((card) => card.operations.length > 0);
+    const operations = cards.flatMap((card) => card.operations);
+    return {
+      cards,
+      operationOptions,
+      totalCardCount: cards.length,
+      totalOperationCount: operations.length,
+    };
+  }
+
+  async updateProductionProgress(
+    request: ProductionProgressUpdateRequest,
+    actor: AuthUser,
+    ipAddress = '',
+  ) {
+    const payload = productionProgressUpdateSchema.parse(request);
+    payload.status = payload.actualEndDate ? 'completed' : payload.actualStartDate ? 'in_progress' : 'not_started';
+    if (Boolean(payload.scheduledStartDate) !== Boolean(payload.scheduledEndDate)) {
+      throw new Error('实际排产开始和结束日期需要同时填写。');
+    }
+    if (
+      payload.scheduledStartDate &&
+      dayjs(payload.scheduledEndDate).isBefore(payload.scheduledStartDate, 'day')
+    ) {
+      throw new Error('实际排产结束日期不能早于开始日期。');
+    }
+    if (
+      payload.actualStartDate &&
+      payload.actualEndDate &&
+      dayjs(payload.actualEndDate).isBefore(payload.actualStartDate, 'day')
+    ) {
+      throw new Error('实际完成日期不能早于实际开始日期。');
+    }
+    const [operation] = this.sqlite.query<ProductionScheduleRow>(
+      `
+        SELECT
+          c.id AS card_id, c.source_card_id, c.plan_number, c.customer_code, c.product_name,
+          COALESCE(NULLIF(origin.created_by_user_id, ''), c.created_by_user_id) AS prepared_user_id,
+          c.material, c.specification, c.quantity, c.order_date, c.delivery_date, c.version_no,
+          co.operation_code, od.name AS operation_name, co.custom_name, co.department,
+          co.sort_order, co.delivery_time
+        FROM process_cards c
+        LEFT JOIN process_cards origin ON origin.id = c.source_card_id
+        JOIN card_operations co ON co.card_id = c.id AND co.enabled = 1
+        JOIN operation_definitions od ON od.code = co.operation_code
+        WHERE c.id = ? AND c.status = 'approved' AND co.operation_code = ?
+      `,
+      [payload.cardId, payload.operationCode],
+    );
+    if (!operation) {
+      throw new Error('只能登记当前已批准工艺卡中已启用工序的执行进度。');
+    }
+    if (!hasWorkflowRole(actor, 'prepare')) {
+      throw Object.assign(new Error('仅管理员或具有编制角色的账号可维护排产和实际生产记录。'), { statusCode: 403 });
+    }
+
+    const businessCardId = operation.source_card_id || operation.card_id;
+    const [before] = this.sqlite.query<ProductionProgressRow>(
+      `SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_start_date, scheduled_end_date,
+              actual_start_date, actual_end_date,
+              completed_quantity, note, updated_by_name, updated_at
+       FROM production_operation_progress
+       WHERE business_card_id = ? AND operation_code = ?`,
+      [businessCardId, payload.operationCode],
+    );
+    const now = new Date().toISOString();
+    this.sqlite.transaction(() => {
+      this.sqlite.run(
+        `
+          INSERT INTO production_operation_progress
+          (id, business_card_id, operation_code, status, scheduled_start_date, scheduled_end_date,
+           actual_start_date, actual_end_date,
+           completed_quantity, note, updated_by_user_id, updated_by_name, created_at, updated_at, scheduled_quantity)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (business_card_id, operation_code) DO UPDATE SET
+            status = excluded.status,
+            scheduled_quantity = excluded.scheduled_quantity,
+            scheduled_start_date = excluded.scheduled_start_date,
+            scheduled_end_date = excluded.scheduled_end_date,
+            actual_start_date = excluded.actual_start_date,
+            actual_end_date = excluded.actual_end_date,
+            completed_quantity = excluded.completed_quantity,
+            note = excluded.note,
+            updated_by_user_id = excluded.updated_by_user_id,
+            updated_by_name = excluded.updated_by_name,
+            updated_at = excluded.updated_at
+        `,
+        [
+          randomUUID(), businessCardId, payload.operationCode, payload.status,
+          payload.scheduledStartDate, payload.scheduledEndDate,
+          payload.actualStartDate, payload.actualEndDate, payload.completedQuantity, payload.note,
+          actor.id, actor.displayName, now, now, payload.scheduledQuantity,
+        ],
+      );
+      this.writeAuditLog({
+        category: 'process_card',
+        entityType: 'production_operation_progress',
+        entityId: `${businessCardId}:${payload.operationCode}`,
+        action: 'update_production_progress',
+        actor,
+        summary: `更新生产进度：${operation.plan_number} · ${operation.custom_name || operation.operation_name}`,
+        changes: [
+          { field: '排产重量（kg）', before: before?.scheduled_quantity ?? '', after: payload.scheduledQuantity },
+          { field: '实际排产开始日期', before: before?.scheduled_start_date ?? '', after: payload.scheduledStartDate },
+          { field: '实际排产结束日期', before: before?.scheduled_end_date ?? '', after: payload.scheduledEndDate },
+          { field: '实际开始日期', before: before?.actual_start_date ?? '', after: payload.actualStartDate },
+          { field: '实际完成日期', before: before?.actual_end_date ?? '', after: payload.actualEndDate },
+          { field: '完成数量', before: before?.completed_quantity ?? '', after: payload.completedQuantity },
+          { field: '进度说明', before: before?.note ?? '', after: payload.note },
+        ],
+        ipAddress,
+      });
+    });
+    await this.sqlite.persist();
+    return { success: true };
   }
 
   async findProcessCardPrefills(filters: {

@@ -5,6 +5,9 @@ import type {
   BatchExportRequest,
   DashboardOverview,
   DepartmentOption,
+  HeatTreatmentImportSummary,
+  HeatTreatmentRecipe,
+  HeatTreatmentRecipeUpdateRequest,
   LoginRequest,
   LoginResponse,
   NextPendingApprovalResponse,
@@ -16,6 +19,9 @@ import type {
   ProcessCardPayload,
   ProductionPlanAttachment,
   ProductionPlanCardRelations,
+  ProductionProgressUpdateRequest,
+  ProductionScheduleFilters,
+  ProductionScheduleOverview,
   ProductPrefillCandidate,
   NotificationOverview,
   UserAccount,
@@ -204,6 +210,24 @@ export const api = {
 
   getProcessCard: async (id: string) => request<ProcessCardPayload>(`/api/process-cards/${id}`),
 
+  getProductionSchedule: async (filters: ProductionScheduleFilters) => {
+    const query = new URLSearchParams();
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value?.trim()) {
+        query.set(key, value.trim());
+      }
+    });
+    return request<ProductionScheduleOverview>(
+      `/api/production-schedule${query.size > 0 ? `?${query.toString()}` : ''}`,
+    );
+  },
+
+  updateProductionProgress: async (payload: ProductionProgressUpdateRequest) =>
+    request<{ success: boolean }>('/api/production-schedule/progress', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
   getCardProductionPlan: async (id: string) =>
     request<{ item: ProductionPlanAttachment | null }>(`/api/process-cards/${id}/production-plan`),
 
@@ -211,6 +235,50 @@ export const api = {
     request<{ item: ProductionPlanAttachment | null }>(`/api/process-cards/${cardId}/production-plan`, {
       method: 'PUT',
       body: JSON.stringify({ productionPlanId }),
+    }),
+
+  listHeatTreatmentRecipes: async (filters: {
+    keyword?: string;
+    material?: string;
+    standardNo?: string;
+    includeInactive?: boolean;
+  } = {}) => {
+    const query = new URLSearchParams();
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value !== undefined && value !== '' && value !== false) {
+        query.set(key, String(value));
+      }
+    });
+    return request<{ items: HeatTreatmentRecipe[] }>(
+      `/api/heat-treatment-recipes${query.toString() ? `?${query.toString()}` : ''}`,
+    );
+  },
+
+  importHeatTreatmentRecipes: async (file: File) =>
+    request<{ summary: HeatTreatmentImportSummary }>('/api/heat-treatment-recipes/import', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name),
+      },
+      body: file,
+    }),
+
+  previewHeatTreatmentRecipes: async (file: File) =>
+    request<{ items: Array<Pick<HeatTreatmentRecipe, 'standardNo' | 'standardVersion' | 'materialGrade' | 'materialCode' | 'steps'>> }>('/api/heat-treatment-recipes/import?preview=true', {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(file.name) }, body: file,
+    }),
+
+  getHeatTreatmentRecipeVersions: async (id: string) =>
+    request<{ items: Array<{ item: HeatTreatmentRecipe; changedBy: string; createdAt: string }> }>(`/api/heat-treatment-recipes/${id}/versions`),
+
+  setHeatTreatmentRecipeActive: async (id: string, active: boolean) =>
+    request<{ success: boolean }>(`/api/heat-treatment-recipes/${id}/active`, { method: 'PUT', body: JSON.stringify({ active }) }),
+
+  updateHeatTreatmentRecipe: async (id: string, payload: HeatTreatmentRecipeUpdateRequest) =>
+    request<{ item: HeatTreatmentRecipe | null }>(`/api/heat-treatment-recipes/${id}`, {
+      method: id ? 'PUT' : 'POST',
+      body: JSON.stringify(payload),
     }),
 
   listProductionPlans: async (keyword = '') =>

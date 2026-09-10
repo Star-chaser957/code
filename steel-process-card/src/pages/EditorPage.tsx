@@ -5,6 +5,7 @@ import type {
   ApprovalAction,
   CardOperation,
   DepartmentOption,
+  HeatTreatmentRecipe,
   OperationDefinition,
   ProcessCardPayload,
   ProductionPlanAttachment,
@@ -157,6 +158,7 @@ export function EditorPage() {
 
   const [definitions, setDefinitions] = useState<OperationDefinition[]>([]);
   const [departmentOptions, setDepartmentOptions] = useState<DepartmentOption[]>([]);
+  const [heatTreatmentRecipes, setHeatTreatmentRecipes] = useState<HeatTreatmentRecipe[]>([]);
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [card, setCard] = useState<ProcessCardPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -182,17 +184,19 @@ export function EditorPage() {
   useEffect(() => {
     const load = async () => {
       try {
-        const [definitionResponse, departmentResponse, userResponse, productionPlanResponse] = await Promise.all([
+        const [definitionResponse, departmentResponse, userResponse, productionPlanResponse, heatTreatmentResponse] = await Promise.all([
           api.getOperationDefinitions(),
           api.getDepartmentOptions(),
           api.getUsers(),
           api.listProductionPlans(),
+          HEAT_TREATMENT_LIBRARY_ENABLED ? api.listHeatTreatmentRecipes() : Promise.resolve({ items: [] }),
         ]);
 
         setDefinitions(definitionResponse.items);
         setDepartmentOptions(departmentResponse.items);
         setUsers(userResponse.items);
         setProductionPlans(productionPlanResponse.items);
+        setHeatTreatmentRecipes(heatTreatmentResponse.items);
 
         if (id) {
           const [detail, attachmentResponse] = await Promise.all([
@@ -927,6 +931,8 @@ export function EditorPage() {
                   definition={definition}
                   operation={operation}
                   departmentOptions={departmentOptions}
+                  heatTreatmentRecipes={heatTreatmentRecipes}
+                  cardMaterial={card.material}
                   readOnly={!canEdit}
                   onToggleEnabled={() => toggleOperation(operation.operationCode)}
                   onChange={(updater) => updateOperation(operation.operationCode, updater)}
@@ -1136,3 +1142,4 @@ export function EditorPage() {
     </div>
   );
 }
+import { HEAT_TREATMENT_LIBRARY_ENABLED } from '../../shared/features';
