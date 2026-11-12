@@ -112,6 +112,8 @@ const processCardSchema = z.object({
       customName: z.string().optional().default(''),
       department: z.string(),
       specialCharacteristic: z.string(),
+      taxInclusivePrice: z.string().trim().regex(/^(?:\d+(?:\.\d+)?)?$/, '含税单价须为非负数字').max(24).default(''),
+      priceUnit: z.enum(['kg', 'ton']).default('kg'),
       deliveryTime: z.string(),
       otherRequirements: z.string(),
       remark: z.string(),
@@ -309,6 +311,8 @@ type OperationRow = {
   custom_name: string;
   department: string;
   special_characteristic: string;
+  tax_inclusive_price?: string | null;
+  price_unit?: 'kg' | 'ton';
   delivery_time: string;
   other_requirements: string;
   remark: string;
@@ -708,6 +712,8 @@ const compareOperationChanges = (
     compareAuditField(changes, `${name} · 工序名称`, before.customName, after.customName);
     compareAuditField(changes, `${name} · 生产部门`, before.department, after.department);
     compareAuditField(changes, `${name} · 特殊特性`, before.specialCharacteristic, after.specialCharacteristic);
+    compareAuditField(changes, `${name} · 含税单价`, before.taxInclusivePrice || '', after.taxInclusivePrice || '');
+    compareAuditField(changes, `${name} · 计价单位`, before.priceUnit === 'ton' ? '元/吨' : '元/kg', after.priceUnit === 'ton' ? '元/吨' : '元/kg');
     compareAuditField(changes, `${name} · 工艺/制造`, describeOperationOptions(before), describeOperationOptions(after));
     compareAuditField(changes, `${name} · 产品要求`, describeOperationDetails(before), describeOperationDetails(after));
     compareAuditField(changes, `${name} · 交付时间`, before.deliveryTime, after.deliveryTime);
@@ -1026,6 +1032,8 @@ export class ProcessCardRepository {
     this.ensureColumn('process_cards', 'status', "TEXT NOT NULL DEFAULT 'draft'");
     this.ensureColumn('process_cards', 'length_tolerance', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('card_operations', 'custom_name', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('card_operations', 'tax_inclusive_price', 'TEXT DEFAULT NULL');
+    this.ensureColumn('card_operations', 'price_unit', "TEXT NOT NULL DEFAULT 'kg'");
     this.ensureColumn('process_cards', 'current_step', "TEXT NOT NULL DEFAULT 'prepare'");
     this.ensureColumn('process_cards', 'current_handler_user_id', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('process_cards', 'created_by_user_id', "TEXT NOT NULL DEFAULT ''");
@@ -1934,7 +1942,7 @@ export class ProcessCardRepository {
     return { id: row?.id ?? null };
   }
 
-  private toProductionPlanAttachment(row: ProductionPlanDocumentRow): ProductionPlanAttachment {
+  private toProductionPlanAttachment(row: ProductionPlanDocumentRow, linkedCount?: number): ProductionPlanAttachment {
     return {
       id: row.id,
       planNumber: row.plan_number,
@@ -1943,7 +1951,7 @@ export class ProcessCardRepository {
       size: Number(row.file_size),
       uploadedByName: row.uploaded_by_name,
       createdAt: row.created_at,
-      linkedCardCount: this.countLinkedBusinessCards(row.id),
+      linkedCardCount: linkedCount ?? this.countLinkedBusinessCards(row.id),
     };
   }
 
@@ -2070,7 +2078,18 @@ export class ProcessCardRepository {
       `,
       normalizedKeyword ? [`%${normalizedKeyword}%`, `%${normalizedKeyword}%`] : [],
     );
-    return rows.map((row) => this.toProductionPlanAttachment(row));
+    const cards = this.sqlite.query<CardRow>('SELECT id, source_card_id FROM process_cards');
+    const cardMap = new Map(cards.map((card) => [card.id, card]));
+    const links = this.sqlite.query<{ card_id: string; production_plan_id: string }>(
+      'SELECT card_id, production_plan_id FROM process_card_plan_links',
+    );
+    const counts = new Map<string, Set<string>>();
+    for (const link of links) {
+      const roots = counts.get(link.production_plan_id) ?? new Set<string>();
+      roots.add(this.getBusinessCardRootId(link.card_id, cardMap));
+      counts.set(link.production_plan_id, roots);
+    }
+    return rows.map((row) => this.toProductionPlanAttachment(row, counts.get(row.id)?.size ?? 0));
   }
 
   matchProductionPlan(planNumber: string) {
@@ -3347,7 +3366,7 @@ export class ProcessCardRepository {
       operations: definitions.map((definition) => {
         const saved = operationRows.find((item) => item.operation_code === definition.code);
         if (!saved) {
-          return createEmptyOperation(definition);
+          return { ...createEmptyOperation(definition), taxInclusivePrice: operationRows.some((row) => row.tax_inclusive_price != null) ? '' : undefined };
         }
 
         const selectedOptionCodes = optionRows
@@ -3373,6 +3392,8 @@ export class ProcessCardRepository {
           customName: saved.custom_name || '',
           department: saved.department,
           specialCharacteristic: saved.special_characteristic || '',
+          taxInclusivePrice: saved.tax_inclusive_price ?? undefined,
+          priceUnit: saved.price_unit || 'kg',
           deliveryTime: saved.delivery_time,
           otherRequirements: saved.other_requirements,
           remark: saved.remark,
@@ -3911,6 +3932,9 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
           '',
         ],
       );
+
+      this.sqlite.run('UPDATE card_operations SET tax_inclusive_price = ?, price_unit = ? WHERE id = ?',
+        [operation.taxInclusivePrice ?? '', operation.priceUnit || 'kg', operationId]);
 
       for (const optionCode of operation.selectedOptionCodes) {
         this.sqlite.run(

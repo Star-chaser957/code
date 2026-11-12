@@ -1788,6 +1788,10 @@ a {
   width: 6%;
 }
 
+.col-price {
+  width: 9%;
+}
+
 .col-delivery {
   width: 12%;
 }
@@ -4004,6 +4008,58 @@ a {
   font-size: 10px;
 }
 
+.schedule-group-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+  font-size: 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+}
+
+.schedule-order-heading {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 10px 16px;
+  background: #eaf2ed;
+  border-block: 1px solid #d7e4dc;
+}
+
+.schedule-order-heading button {
+  border: 0;
+  background: transparent;
+  color: #24523e;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 4px;
+}
+
+.schedule-order-heading button:first-child {
+  font-weight: 700;
+}
+
+.schedule-order-heading small {
+  margin-left: 12px;
+  font-weight: 400;
+}
+
+.schedule-card-cell .schedule-card-specification {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.schedule-card-cell .schedule-card-route {
+  white-space: normal;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .schedule-track {
   position: relative;
   display: flex;
@@ -4039,6 +4095,35 @@ a {
   height: 27px;
   background: var(--operation-color);
 }
+
+.schedule-card-cell--lanes {
+  padding-right: 58px;
+}
+
+.schedule-card-cell .schedule-lane-label {
+  position: absolute;
+  right: 0;
+  width: 48px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: #426552;
+  border-left: 1px solid #e3e9e6;
+  line-height: 25px;
+}
+
+.schedule-lane-label--plan { top: 8px; height: 27px; }
+.schedule-lane-label--scheduled { top: 41px; }
+.schedule-lane-label--actual { top: 72px; }
+
+.schedule-timeline__days--draggable {
+  cursor: grab;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+.schedule-timeline__days--draggable:active { cursor: grabbing; }
+.schedule-timeline__days--draggable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .schedule-operation--scheduled {
   top: 41px;
@@ -4089,6 +4174,13 @@ a {
   font-size: 13px;
   font-weight: 400;
   color: var(--muted);
+}
+
+.schedule-readonly-note {
+  grid-column: 1 / -1;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .production-schedule-page .schedule-progress-context > span:nth-child(2) strong {
   font-size: 17px;

@@ -459,6 +459,8 @@ export const createEmptyOperation = (definition: OperationDefinition): CardOpera
   customName: '',
   department: '',
   specialCharacteristic: '',
+  taxInclusivePrice: '',
+  priceUnit: 'kg',
   deliveryTime: '',
   otherRequirements: '',
   remark: '',

@@ -24,7 +24,6 @@ type OperationEditorProps = {
   disableMoveDown: boolean;
 };
 
-const SPECIAL_CHARACTERISTIC_OPTIONS = ['', '△', 'S', '■'];
 
 function getRecipeMaterialLabel(recipe: HeatTreatmentRecipe) {
   return recipe.materialGrade || recipe.materialCode || recipe.materialAlias || '未命名材料';
@@ -494,20 +493,23 @@ export function OperationEditor({
         </label>
 
         <label className="field">
-          <span>特殊特性</span>
+          <span>含税单价（选填）</span>
+          <input type="number" min="0" step="any" value={operation.taxInclusivePrice ?? ''} disabled={readOnly} placeholder="不计价可留空"
+            onChange={(event) => onChange((current) => ({ ...current, taxInclusivePrice: event.target.value }))} />
+        </label>
+        <label className="field">
+          <span>计价单位</span>
           <select
-            value={operation.specialCharacteristic}
+            value={operation.priceUnit || 'kg'}
             disabled={readOnly}
             onChange={(event) =>
-              onChange((current) => ({ ...current, specialCharacteristic: event.target.value }))
+              onChange((current) => ({ ...current, priceUnit: event.target.value as 'kg' | 'ton' }))
             }
           >
-            {SPECIAL_CHARACTERISTIC_OPTIONS.map((option) => (
-              <option key={option || 'blank'} value={option}>
-                {option}
-              </option>
-            ))}
+            <option value="kg">元/kg</option>
+            <option value="ton">元/吨</option>
           </select>
+          <small>切换单位不换算金额，请核对单价。</small>
         </label>
 
         <label className="field">

@@ -30,6 +30,11 @@ export function ProductionPlanPage() {
   const [previewItem, setPreviewItem] = useState<ProductionPlanAttachment | null>(null);
   const [relationItem, setRelationItem] = useState<ProductionPlanAttachment | null>(null);
   const [keyword, setKeyword] = useState('');
+  const [page, setPage] = useState(1);
+  const filteredItems = useMemo(() => items.filter((item) => item.planNumber.toLowerCase().includes(keyword.trim().toLowerCase())), [items, keyword]);
+  const totalPages = Math.max(1, Math.ceil(filteredItems.length / 12));
+  const currentPage = Math.min(page, totalPages);
+  const visibleItems = useMemo(() => filteredItems.slice((currentPage - 1) * 12, currentPage * 12), [filteredItems, currentPage]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -64,34 +69,27 @@ export function ProductionPlanPage() {
   useEffect(() => {
     let active = true;
     const objectUrls: string[] = [];
-    void Promise.all(
-      items.map(async (item) => {
+    setPreviewUrls({});
+    let nextIndex = 0;
+    const worker = async () => {
+      while (active && nextIndex < visibleItems.length) {
+        const item = visibleItems[nextIndex++];
         try {
           const url = URL.createObjectURL(await api.getProductionPlanContent(item.id));
+          if (!active) { URL.revokeObjectURL(url); return; }
           objectUrls.push(url);
-          return [item.id, url] as const;
+          setPreviewUrls((current) => ({ ...current, [item.id]: url }));
         } catch {
-          return [item.id, ''] as const;
+          // Leave the attachment card available even if its preview fails.
         }
-      }),
-    ).then((entries) => {
-      if (active) {
-        setPreviewUrls(Object.fromEntries(entries));
       }
-    });
+    };
+    void Promise.all(Array.from({ length: 3 }, () => worker()));
     return () => {
       active = false;
       objectUrls.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [items]);
-
-  const filteredItems = useMemo(() => {
-    const normalized = keyword.trim().toLowerCase();
-    if (!normalized) {
-      return items;
-    }
-    return items.filter((item) => item.planNumber.toLowerCase().includes(normalized));
-  }, [items, keyword]);
+  }, [visibleItems]);
 
   const selectPendingFile = (file: File) => {
     const validationError = validateFile(file);
@@ -195,10 +193,10 @@ export function ProductionPlanPage() {
       ) : null}
 
       <section className="panel">
-        <div className="panel__header"><div><h3>计划单列表</h3><span>共 {items.length} 份</span></div><input className="production-plan-search" value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="搜索计划单号" /></div>
+        <div className="panel__header"><div><h3>计划单列表</h3><span>共 {filteredItems.length} 份</span></div><input className="production-plan-search" value={keyword} onChange={(event) => { setKeyword(event.target.value); setPage(1); setPreviewItem(null); }} placeholder="搜索计划单号" /></div>
         {loading ? <div className="state">正在读取附件...</div> : (
           <div className="production-plan-library">
-            {filteredItems.map((item) => (
+            {visibleItems.map((item) => (
               <article className="production-plan-library__item" key={item.id}>
                 <div className="production-plan-library__heading"><div><strong>{item.planNumber}</strong><button type="button" className={`production-plan-link-count ${item.linkedCardCount > 0 ? 'has-links' : ''}`} onClick={() => setRelationItem(item)}>已关联 <b>{item.linkedCardCount}</b> 张工艺卡<small>点击查看</small></button></div><small>{new Date(item.createdAt).toLocaleDateString('zh-CN')}</small></div>
                 <ProductionPlanAttachmentPanel attachment={item} previewUrl={previewUrls[item.id] || ''} compact onOpen={() => setPreviewItem(item)} />
@@ -208,6 +206,11 @@ export function ProductionPlanPage() {
             {filteredItems.length === 0 ? <div className="state">当前没有符合条件的生产计划单附件。</div> : null}
           </div>
         )}
+        <div className="toolbar toolbar--end">
+          <span>第 {currentPage} / {totalPages} 页，每页 12 份</span>
+          <button type="button" className="button button--ghost" disabled={currentPage <= 1} onClick={() => { setPreviewItem(null); setPage(currentPage - 1); }}>上一页</button>
+          <button type="button" className="button button--ghost" disabled={currentPage >= totalPages} onClick={() => { setPreviewItem(null); setPage(currentPage + 1); }}>下一页</button>
+        </div>
       </section>
     </div>
   );

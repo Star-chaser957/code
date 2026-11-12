@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS card_operations (
   custom_name TEXT NOT NULL DEFAULT '',
   department TEXT NOT NULL DEFAULT '',
   special_characteristic TEXT NOT NULL DEFAULT '',
+  tax_inclusive_price TEXT DEFAULT NULL,
+  price_unit TEXT NOT NULL DEFAULT 'kg',
   delivery_time TEXT NOT NULL DEFAULT '',
   other_requirements TEXT NOT NULL DEFAULT '',
   remark TEXT NOT NULL DEFAULT '',

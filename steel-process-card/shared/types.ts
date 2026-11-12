@@ -75,6 +75,8 @@ export type CardOperation = {
   customName: string;
   department: string;
   specialCharacteristic: string;
+  taxInclusivePrice?: string;
+  priceUnit?: 'kg' | 'ton';
   deliveryTime: string;
   otherRequirements: string;
   remark: string;

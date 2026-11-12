@@ -16,7 +16,6 @@ import {
   APPROVAL_ACTION_COMMENT_REQUIRED,
   APPROVAL_ACTION_LABELS,
   CARD_STATUS_LABELS,
-  FIXED_REMARK,
   MAIN_INFO_FIELDS,
 } from '../../shared/types';
 import { useAuth } from '../auth/AuthProvider';
@@ -69,6 +68,8 @@ function clonePrefillOperations(
     return {
       ...source,
       id: undefined,
+      taxInclusivePrice: '',
+      priceUnit: 'kg',
       remark: '',
       details: source.details.map((detail, index) => ({
         ...detail,
@@ -203,7 +204,7 @@ export function EditorPage() {
             api.getProcessCard(id),
             api.getCardProductionPlan(id),
           ]);
-          setCard({ ...detail, remark: FIXED_REMARK });
+          setCard({ ...detail, remark: '', operations: detail.operations.map((operation) => ({ ...operation, taxInclusivePrice: operation.taxInclusivePrice ?? '', priceUnit: operation.priceUnit || 'kg' })) });
           setProductionPlan(attachmentResponse.item);
         } else {
           const emptyCard = createEmptyProcessCard(definitionResponse.items);
@@ -441,13 +442,13 @@ export function EditorPage() {
   };
 
   const persistCard = async (currentCard: ProcessCardPayload) => {
-    const payload = { ...currentCard, remark: FIXED_REMARK };
+    const payload = { ...currentCard, remark: '' };
     const saved =
       isEditMode && id ? await api.updateProcessCard(id, payload) : await api.createProcessCard(payload);
     if (saved.id) {
       await api.linkProductionPlanToCard(saved.id, productionPlan?.id ?? '');
     }
-    setCard({ ...saved, remark: FIXED_REMARK });
+    setCard({ ...saved, remark: '' });
 
     if (!isEditMode) {
       navigate(`/cards/${saved.id}/edit`, { replace: true });
@@ -1040,7 +1041,7 @@ export function EditorPage() {
 
             <label className="field field--full">
               <span>备注</span>
-              <textarea className="textarea--fixed" value={FIXED_REMARK} readOnly />
+              <textarea className="textarea--fixed" value="" placeholder="无固定备注" readOnly />
             </label>
           </div>
         </section>

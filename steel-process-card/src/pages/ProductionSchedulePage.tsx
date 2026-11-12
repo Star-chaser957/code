@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import dayjs from 'dayjs';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import type {
   ProductionOperationProgress,
   ProductionScheduleCard,
@@ -153,28 +153,77 @@ function TimelineView({
   onOpenCard: (cardId: string) => void;
 }) {
   const timelineWidth = days.length * DAY_WIDTH;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ x: number; scrollLeft: number } | null>(null);
   const rowStyle = { gridTemplateColumns: `${CARD_WIDTH}px ${timelineWidth}px` };
+  const [collapsed, setCollapsed] = useState<string[]>([]);
+  const [focusedOrder, setFocusedOrder] = useState<string | null>(null);
+  const groups = new Map<string, ProductionScheduleCard[]>();
+  cards.forEach((card) => {
+    const key = JSON.stringify([card.customerCode, card.planNumber || card.id]);
+    groups.set(key, [...(groups.get(key) || []), card]);
+  });
+  const activeFocus = focusedOrder && groups.has(focusedOrder) ? focusedOrder : null;
 
   return (
-    <div className="schedule-scroll">
+    <>
+    <div className="schedule-group-guide">
+      <span>按订单分组，每张工艺卡独立展示；同名工序不代表合批生产。路线仅含当前筛选下已填写时间的工序。</span>
+      {activeFocus ? <button type="button" className="button button--ghost button--small" onClick={() => setFocusedOrder(null)}>显示全部订单</button> : null}
+    </div>
+    <div className="schedule-scroll" ref={scrollRef}>
       <div className="schedule-timeline" style={{ minWidth: CARD_WIDTH + timelineWidth }}>
         <div className="schedule-timeline__header" style={rowStyle}>
           <div className="schedule-timeline__corner">订单 / 产品</div>
-          <div className="schedule-timeline__days">
+          <div className="schedule-timeline__days schedule-timeline__days--draggable"
+            tabIndex={0} aria-label="日期时间轴，可左右拖动或使用左右方向键滚动" title="拖动日期表头可左右查看"
+            onPointerDown={(event) => {
+              if (event.button !== 0 || !scrollRef.current) return;
+              dragRef.current = { x: event.clientX, scrollLeft: scrollRef.current.scrollLeft };
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (dragRef.current && scrollRef.current) scrollRef.current.scrollLeft = dragRef.current.scrollLeft + dragRef.current.x - event.clientX;
+            }}
+            onPointerUp={(event) => {
+              dragRef.current = null;
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+            }}
+            onPointerCancel={() => { dragRef.current = null; }}
+            onLostPointerCapture={() => { dragRef.current = null; }}
+            onKeyDown={(event) => {
+              if (scrollRef.current && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+                event.preventDefault();
+                scrollRef.current.scrollLeft += event.key === 'ArrowLeft' ? -DAY_WIDTH * 3 : DAY_WIDTH * 3;
+              }
+            }}>
             {days.map((date) => (
               <div className={`schedule-day ${dayjs(date).day() === 0 || dayjs(date).day() === 6 ? 'is-weekend' : ''}`} key={date}>
-                <strong>{dayjs(date).format('D')}</strong>
-                <span>{dayjs(date).format('dd')}</span>
+                <strong>{dayjs(date).format('M/D')}</strong>
+                <span>{['周日', '周一', '周二', '周三', '周四', '周五', '周六'][dayjs(date).day()]}</span>
               </div>
             ))}
           </div>
         </div>
-        {cards.map((card) => (
+        {Array.from(groups).filter(([key]) => !activeFocus || key === activeFocus).map(([key, orderCards]) => (
+          <Fragment key={key}>
+          <div className="schedule-order-heading">
+            <button type="button" aria-expanded={!collapsed.includes(key)} onClick={() => setCollapsed((current) => current.includes(key) ? current.filter((item) => item !== key) : [...current, key])}>
+              <span>{collapsed.includes(key) ? '+' : '-'}</span> {orderCards[0].planNumber || '未填订单号'}
+              <small>客户 {orderCards[0].customerCode || '未填写'} · {orderCards.length} 张工艺卡</small>
+            </button>
+            <button type="button" onClick={() => { setFocusedOrder(key); setCollapsed((current) => current.filter((item) => item !== key)); }}>只看此订单</button>
+          </div>
+        {!collapsed.includes(key) && orderCards.map((card, index) => (
           <div className="schedule-timeline__row" style={rowStyle} key={card.id}>
-            <button type="button" className="schedule-card-cell" onClick={() => onOpenCard(card.id)}>
-              <strong>{card.planNumber}</strong>
-              <span>{card.productName} · {card.material || '未填材质'}</span>
-              <small>V{card.versionNo}</small>
+            <button type="button" className="schedule-card-cell schedule-card-cell--lanes" onClick={() => onOpenCard(card.id)}>
+              <strong>{index + 1}. {card.productName || '未填产品'}</strong>
+              <span className="schedule-card-specification">{card.specification || '未填规格'} · {card.material || '未填材质'}</span>
+              <small>工艺路线 · V{card.versionNo}</small>
+              <span className="schedule-card-route">{card.operations.map((operation) => operation.operationName).join(' → ')}</span>
+              <span className="schedule-lane-label schedule-lane-label--plan">计划</span>
+              <span className="schedule-lane-label schedule-lane-label--scheduled">排产</span>
+              <span className="schedule-lane-label schedule-lane-label--actual">实际</span>
             </button>
             <div className="schedule-track" style={{ width: timelineWidth }}>
               {days.map((date) => <i className={dayjs(date).day() === 0 || dayjs(date).day() === 6 ? 'is-weekend' : ''} key={date} />)}
@@ -233,8 +282,11 @@ function TimelineView({
             </div>
           </div>
         ))}
+          </Fragment>
+        ))}
       </div>
     </div>
+    </>
   );
 }
 
@@ -365,11 +417,17 @@ function TimeReviewView({
 
 export function ProductionSchedulePage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { pushToast } = useToast();
   const defaultStart = dayjs().startOf('month').format('YYYY-MM-DD');
   const defaultEnd = dayjs().endOf('month').format('YYYY-MM-DD');
-  const [draftFilters, setDraftFilters] = useState<ProductionScheduleFilters>({ startDate: defaultStart, endDate: defaultEnd, operationCode: '', keyword: '' });
-  const [filters, setFilters] = useState<ProductionScheduleFilters>(draftFilters);
+  const filters = useMemo<ProductionScheduleFilters>(() => ({
+    startDate: searchParams.get('startDate') || defaultStart,
+    endDate: searchParams.get('endDate') || defaultEnd,
+    operationCode: searchParams.get('operationCode') || '',
+    keyword: searchParams.get('keyword') || '',
+  }), [searchParams, defaultStart, defaultEnd]);
+  const [draftFilters, setDraftFilters] = useState<ProductionScheduleFilters>(filters);
   const [overview, setOverview] = useState<ProductionScheduleOverview | null>(null);
   const [view, setView] = useState<'timeline' | 'load' | 'review'>('timeline');
   const [selected, setSelected] = useState<SelectedOperation | null>(null);
@@ -405,6 +463,7 @@ export function ProductionSchedulePage() {
   };
 
   useEffect(() => {
+    setDraftFilters(filters);
     void load(filters);
     // Filters are applied explicitly by the search button.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -431,7 +490,15 @@ export function ProductionSchedulePage() {
       return;
     }
     setError('');
-    setFilters({ ...draftFilters });
+    const params = new URLSearchParams();
+    Object.entries(draftFilters).forEach(([key, value]) => {
+      if (value) params.set(key, String(value));
+    });
+    if (params.toString() === searchParams.toString()) {
+      void load(filters);
+    } else {
+      setSearchParams(params, { replace: true });
+    }
   };
 
   const saveProgress = async () => {
@@ -494,7 +561,7 @@ export function ProductionSchedulePage() {
         </div>
         {loading ? <div className="state">正在整理已批准工艺卡...</div> : overview && overview.cards.length > 0 ? (
           view === 'timeline'
-            ? <TimelineView cards={overview.cards} days={days} selected={selected} onSelect={selectOperation} onOpenCard={(cardId) => navigate(`/cards/${cardId}/print`)} />
+            ? <TimelineView cards={overview.cards} days={days} selected={selected} onSelect={selectOperation} onOpenCard={(cardId) => navigate(`/cards/${cardId}/print`, { state: { listReturnTo: `/production-schedule?${searchParams.toString()}` } })} />
             : view === 'load'
               ? <OperationLoadView cards={overview.cards} days={days} onInspect={inspectLoad} />
               : <TimeReviewView cards={overview.cards} onSelect={selectOperation} />
@@ -518,7 +585,7 @@ export function ProductionSchedulePage() {
 
       {selected ? (
         <section className="panel schedule-progress-panel">
-          <div className="panel__header"><div><h3>排产与实际进度登记</h3><span>{selected.card.planNumber} · {selected.card.productName} · {selected.operation.operationName}</span></div><button type="button" className="button button--ghost button--small" onClick={() => navigate(`/cards/${selected.card.id}/print`)}>查看工艺卡</button></div>
+          <div className="panel__header"><div><h3>排产与实际进度登记</h3><span>{selected.card.planNumber} · {selected.card.productName} · {selected.operation.operationName}</span></div><button type="button" className="button button--ghost button--small" onClick={() => navigate(`/cards/${selected.card.id}/print`, { state: { listReturnTo: `/production-schedule?${searchParams.toString()}` } })}>查看工艺卡</button></div>
           <div className="schedule-progress-context"><span>生产部门<strong>{selected.operation.department || '未填写'}</strong></span><span>计划区间<strong>{selected.operation.plannedStartDate || '-'} 至 {selected.operation.plannedEndDate || '-'}</strong></span>{selected.operation.hasDateIssue ? <em>工序交付日期早于前序工序，已按单日显示，请核对。</em> : null}</div>
           {selectedComparison ? (
             <div className={`schedule-comparison comparison-${selectedComparison.tone}`}>
@@ -527,10 +594,9 @@ export function ProductionSchedulePage() {
             </div>
           ) : null}
           {!selected.card.canMaintain ? <div className="schedule-entry-groups schedule-entry-groups--readonly">
-            <section className="schedule-entry-group"><h4>原定计划</h4><p>{selected.operation.plannedStartDate} 至 {selected.operation.plannedEndDate}</p></section>
             <section className="schedule-entry-group"><h4>实际排产</h4><p>{progressDraft.scheduledStartDate || '未排产'} 至 {progressDraft.scheduledEndDate || '-'}</p><strong>排产重量：{progressDraft.scheduledQuantity !== '' ? `${progressDraft.scheduledQuantity} kg` : '未填写'}</strong></section>
             <section className="schedule-entry-group"><h4>实际生产</h4><p>{progressDraft.actualStartDate || '未登记'} 至 {progressDraft.actualEndDate || '-'}</p><strong>累计产出：{progressDraft.completedQuantity !== '' ? `${progressDraft.completedQuantity} kg` : '未填写'}</strong></section>
-            <p style={{ whiteSpace: 'pre-wrap' }}>说明：{progressDraft.note || '无'}。管理员或具有编制角色的账号负责维护。</p>
+            <p className="schedule-readonly-note">说明：{progressDraft.note || '无'}。管理员或具有编制角色的账号负责维护。</p>
           </div> : <>
           <div className="schedule-entry-groups">
 <section className="schedule-entry-group"><h4>实际排产</h4><p>填写本工序安排的时间和重量</p><div className="schedule-entry-fields">

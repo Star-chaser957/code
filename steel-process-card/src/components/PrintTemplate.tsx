@@ -14,6 +14,7 @@ export function PrintTemplate({
   logoSrc = '/logo.png',
 }: PrintTemplateProps) {
   const definitionMap = new Map(definitions.map((definition) => [definition.code, definition]));
+  const showPrice = card.operations.some((operation) => operation.taxInclusivePrice !== undefined);
   const enabledOperations = [...card.operations]
     .filter((operation) => operation.enabled)
     .sort((left, right) => left.sortOrder - right.sortOrder);
@@ -94,7 +95,7 @@ export function PrintTemplate({
           <tr>
             <th className="col-process-name">工序</th>
             <th className="col-department">生产部门</th>
-            <th className="col-special">特殊特性</th>
+            <th className={showPrice ? 'col-price' : 'col-special'}>{showPrice ? '含税单价' : '特殊特性'}</th>
             <th className="col-method">工艺/制造</th>
             <th className="col-quality">产品要求</th>
             <th className="col-delivery">交付时间</th>
@@ -117,7 +118,7 @@ export function PrintTemplate({
                   <strong>{cells.checkedName}</strong>
                 </td>
                 <td>{operation.department}</td>
-                <td>{operation.specialCharacteristic}</td>
+                <td>{showPrice ? (operation.taxInclusivePrice?.trim() ? <>{operation.taxInclusivePrice}<br />{operation.priceUnit === 'ton' ? '元/吨' : '元/kg'}</> : '—') : operation.specialCharacteristic}</td>
                 <td>
                   {cells.processLines.map((line, lineIndex) => (
                     <div key={`${lineIndex}-${line}`}>{line}</div>
@@ -166,7 +167,7 @@ export function PrintTemplate({
               {card.approvedBy} {card.approvedDate}
             </td>
             <th>备注</th>
-            <td colSpan={4}>{FIXED_REMARK}</td>
+            <td colSpan={4}>{showPrice ? '' : FIXED_REMARK}</td>
           </tr>
         </tbody>
       </table>

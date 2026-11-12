@@ -47,7 +47,7 @@ export function PrintPage() {
   const [productionPlanLoading, setProductionPlanLoading] = useState(false);
   const previewContainerRef = useRef<HTMLDivElement>(null);
   const locationState = location.state as { listReturnTo?: string } | null;
-  const listReturnTo = locationState?.listReturnTo?.startsWith('/cards')
+  const listReturnTo = locationState?.listReturnTo && /^\/(cards|production-schedule)(\?|$)/.test(locationState.listReturnTo)
     ? locationState.listReturnTo
     : '/cards';
 
@@ -281,7 +281,7 @@ export function PrintPage() {
         </div>
         <div className="review-toolbar-actions">
           <Link to={listReturnTo} replace className="button">
-            返回列表
+            {listReturnTo.startsWith('/production-schedule') ? '返回生产排程' : '返回列表'}
           </Link>
           <div className="review-zoom-controls">
             <button type="button" onClick={() => changeScale(previewScale - 0.1)} aria-label="缩小预览">−</button>
