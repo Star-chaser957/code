@@ -124,6 +124,62 @@ function getScheduleComparison(
   };
 }
 
+function ScheduleHistory() {
+  const [keyword,setKeyword] = useState('');
+  const [result,setResult] = useState<Awaited<ReturnType<typeof api.scheduleHistory>>>();
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  async function search() {
+    setBusy(true);
+    setError('');
+    try { setResult(await api.scheduleHistory(keyword)); }
+    catch (e) { setError(e instanceof Error ? e.message : '查询失败'); }
+    finally { setBusy(false); }
+  }
+  return <details className="panel" onToggle={e => {
+    if (e.currentTarget.open && !result && !busy) void search();
+  }}>
+    <summary style={{cursor:'pointer',fontWeight:700}}>排程历史归档</summary>
+    <p>只读显示升级后版本替代或作废时已登记的进度，不计入当前负荷。</p>
+    <form className="toolbar" onSubmit={e=>{e.preventDefault();void search();}}>
+      <input aria-label="归档关键词" placeholder="计划单号、产品、材质" value={keyword} onChange={e=>setKeyword(e.target.value)} />
+      <button className="button button--primary" disabled={busy}>{busy?'查询中':'查询归档'}</button>
+    </form>
+    {error ? <p role="alert">{error}</p> : result && (result.items.length ? <>
+      {result.more && <p>仅显示最近 200 条，请缩小查询范围。</p>}
+      <div style={{overflow:'auto',maxHeight:'48vh'}}>
+        <table style={{minWidth:930,width:'100%',textAlign:'left'}}>
+          <thead><tr>{['计划单 / 原版','产品 / 材质 / 规格','工序','排产 / 重量','实际 / 产量','登记人 / 说明','归档日期'].map(t=><th key={t}>{t}</th>)}</tr></thead>
+          <tbody>{result.items.map((r,i)=><tr key={i}>
+            <td><a href={`/cards/${r.id}/print`} target="_blank" rel="noreferrer">{r.plan_number} · V{r.version_no}</a></td>
+            <td>{r.product_name}<br/>{r.material} {r.specification}</td><td>{r.operation}</td>
+            <td>{r.scheduled || '-'}<br/>{r.weight && r.weight+' kg'}</td>
+            <td>{r.actual || '-'}<br/>{r.output && r.output+' kg'}</td>
+            <td style={{maxWidth:180,overflowWrap:'anywhere'}}>{r.operator}<br/>{r.note}</td>
+            <td>{r.status==='voided'?'作废':'版本替代'}<br/>{new Date(r.updated_at).toLocaleDateString('zh-CN')}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </> : <p>暂无匹配的历史进度。</p>)}
+  </details>;
+}
+
+function ReviewChanges({id}:{id:string}) {
+  const [changes,setChanges] = useState<Awaited<ReturnType<typeof api.getProcessCardRevisionDiff>>>();
+  useEffect(()=>{
+    let active=true;
+    void api.getProcessCardRevisionDiff(id).then(data=>{if(active)setChanges(data);})
+      .catch(()=>{if(active)setChanges(null);});
+    return ()=>{active=false;};
+  },[id]);
+  return <div className="v11-warning">
+    <strong>待复核 · 请核对继承进度与本次工艺卡变更</strong>
+    {changes?.changes.length ? changes.changes.map((c,i)=><div className="v11-change" key={i}>
+      <b>{c.field}</b><span>V{changes.sourceVersionNo}：{c.before || '-'}</span><span>V{changes.currentVersionNo}：{c.after || '-'}</span>
+    </div>) : <p>{changes===undefined?'正在加载…':'请打开工艺卡核对历史版本。'}</p>}
+  </div>;
+}
+
 function emptyProgress(): ProductionOperationProgress {
   return {
     status: 'not_started',
@@ -153,6 +209,7 @@ function TimelineView({
   onOpenCard: (cardId: string) => void;
 }) {
   const timelineWidth = days.length * DAY_WIDTH;
+  const dayCells = days.map(date => <i className={[0,6].includes(dayjs(date).day()) ? 'is-weekend' : ''} key={date} />);
   const scrollRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ x: number; scrollLeft: number } | null>(null);
   const rowStyle = { gridTemplateColumns: `${CARD_WIDTH}px ${timelineWidth}px` };
@@ -226,7 +283,7 @@ function TimelineView({
               <span className="schedule-lane-label schedule-lane-label--actual">实际</span>
             </button>
             <div className="schedule-track" style={{ width: timelineWidth }}>
-              {days.map((date) => <i className={dayjs(date).day() === 0 || dayjs(date).day() === 6 ? 'is-weekend' : ''} key={date} />)}
+              {dayCells}
               {card.operations.map((operation) => {
                 const plannedPosition = rangePosition(operation.plannedStartDate, operation.plannedEndDate, days);
                 const comparison = getScheduleComparison(operation);
@@ -252,7 +309,7 @@ function TimelineView({
                       title={`${operation.operationName}\n计划：${operation.plannedStartDate} 至 ${operation.plannedEndDate}`}
                       onClick={() => onSelect({ card, operation })}
                     >
-                      <span>{operation.operationName}</span>
+                      <span>{operation.progress.reviewRequired ? '待复核 · ' : ''}{operation.operationName}</span>
                     </button> : null}
                     {scheduledPosition ? (
                       <button
@@ -333,7 +390,7 @@ function OperationLoadView({
       }
       const operationKey = `${operation.operationCode}\u0000${operation.operationName}`;
       days.forEach((date) => {
-        if (!dayjs(date).isBefore(loadStartDate, 'day') && !dayjs(date).isAfter(loadEndDate, 'day')) {
+        if (date >= loadStartDate && date <= loadEndDate) {
           const key = `${operationKey}\u0000${date}`;
           result.set(key, [...(result.get(key) ?? []), { card, operation }]);
         }
@@ -345,22 +402,29 @@ function OperationLoadView({
   return (
     <div className="schedule-scroll">
       <table className="schedule-load-table">
+        <caption style={{ textAlign: 'left', padding: '8px 14px' }}>按工序任务统计占用，优先采用排产日期，未排产按计划估算。区间重量按相交任务整笔计入一次，不代表每日产量。</caption>
         <thead><tr><th>生产工序</th>{days.map((date) => <th key={date}><strong>{dayjs(date).format('D')}</strong><span>{dayjs(date).format('dd')}</span></th>)}</tr></thead>
         <tbody>
           {operationGroups.map((group) => (
             <tr key={group.key}>
-              <th><button type="button" className="schedule-load-operation" onClick={() => onInspect(group.items, `${group.name} · 当前日期范围`)}><strong>{group.name}</strong><span>{group.items.length} 张订单</span></button></th>
+              <th>
+                <button type="button" className="schedule-load-operation" onClick={() => onInspect(group.items, `${group.name} · 当前日期范围`)}>
+                  <strong>{group.name} · {group.items.length} 项任务</strong>
+                  <span>已填排产 {group.items.filter(item => item.operation.progress.scheduledQuantity !== '').length}/{group.items.length} 项
+                    {group.items.some(item => item.operation.progress.scheduledQuantity !== '') &&
+                      ` · ${group.items.reduce((sum, item) => sum + Number(item.operation.progress.scheduledQuantity), 0).toLocaleString()} kg`}
+                  </span>
+                </button>
+              </th>
               {days.map((date) => {
                 const items = loads.get(`${group.key}\u0000${date}`) ?? [];
-                const recorded = items.filter((item) => item.operation.progress.scheduledQuantity !== '');
-                const quantity = recorded.reduce((total, item) => total + Number(item.operation.progress.scheduledQuantity), 0);
                 const level = items.length >= 4 ? 'high' : items.length >= 2 ? 'medium' : items.length > 0 ? 'low' : '';
                 return (
                   <td key={date}>
                     {items.length > 0 ? (
                       <button type="button" className={`load-cell level-${level}`} title={items.map((item) => `${item.card.planNumber} · ${item.operation.department || '未填部门'}`).join('\n')} onClick={() => onInspect(items, `${group.name} · ${dayjs(date).format('M月D日')}`)}>
-                        <strong>{items.length}单</strong>
-                        <span>{recorded.length ? `${quantity.toLocaleString()}kg${recorded.length < items.length ? '（部分已填）' : ''}` : '排产重量未填'}</span>
+                        <strong>{items.length}项</strong>
+                        <span>{new Set(items.map(item => item.card.planNumber)).size}单</span>
                       </button>
                     ) : null}
                   </td>
@@ -437,6 +501,8 @@ export function ProductionSchedulePage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const days = useMemo(() => buildDateRange(filters.startDate ?? '', filters.endDate ?? ''), [filters.endDate, filters.startDate]);
+  const pendingReviews = (overview?.cards ?? []).flatMap(card=>card.operations
+    .filter(op=>op.progress.reviewRequired).map(operation=>({card,operation})));
   const comparisonSummary = useMemo(() => {
     const operations = overview?.cards.flatMap((card) => card.operations) ?? [];
     const comparisons = operations.map((operation) => ({ operation, comparison: getScheduleComparison(operation) }));
@@ -470,6 +536,7 @@ export function ProductionSchedulePage() {
   }, [filters]);
 
   const selectOperation = (selection: SelectedOperation) => {
+    requestAnimationFrame(()=>document.querySelector('.schedule-progress-panel')?.scrollIntoView({block:'start'}));
     setSelected(selection);
     setProgressDraft({ ...selection.operation.progress });
   };
@@ -501,23 +568,25 @@ export function ProductionSchedulePage() {
     }
   };
 
-  const saveProgress = async () => {
+  const saveProgress = async (draft=progressDraft) => {
     if (!selected?.card.canMaintain) {
       return;
     }
+    if (selected.operation.progress.reviewRequired && !window.confirm('已核对新版工艺要求与继承的进度？保存后将解除待复核标记。')) return;
     setSaving(true);
     try {
       await api.updateProductionProgress({
         cardId: selected.card.id,
         operationCode: selected.operation.operationCode,
-        status: progressDraft.actualEndDate ? 'completed' : progressDraft.actualStartDate ? 'in_progress' : 'not_started',
-        scheduledQuantity: progressDraft.scheduledQuantity,
-        scheduledStartDate: progressDraft.scheduledStartDate,
-        scheduledEndDate: progressDraft.scheduledEndDate,
-        actualStartDate: progressDraft.actualStartDate,
-        actualEndDate: progressDraft.actualEndDate,
-        completedQuantity: progressDraft.completedQuantity,
-        note: progressDraft.note,
+        expectedUpdatedAt: draft.updatedAt,
+        status: draft.actualEndDate ? 'completed' : draft.actualStartDate ? 'in_progress' : 'not_started',
+        scheduledQuantity: draft.scheduledQuantity,
+        scheduledStartDate: draft.scheduledStartDate,
+        scheduledEndDate: draft.scheduledEndDate,
+        actualStartDate: draft.actualStartDate,
+        actualEndDate: draft.actualEndDate,
+        completedQuantity: draft.completedQuantity,
+        note: draft.note,
       });
       await load(filters);
       pushToast({ tone: 'success', title: '生产进度已更新', description: `${selected.card.planNumber} · ${selected.operation.operationName}` });
@@ -536,6 +605,7 @@ export function ProductionSchedulePage() {
         <div className="schedule-legend"><span>同一工序同色</span><span>第一行：计划</span><span>第二行：排产</span><span>第三行：实际</span></div>
       </header>
 
+      <ScheduleHistory />
       <section className="panel schedule-filter-panel">
         <label className="field"><span>开始日期</span><input type="date" value={draftFilters.startDate} onChange={(event) => setDraftFilters({ ...draftFilters, startDate: event.target.value })} /></label>
         <label className="field"><span>结束日期</span><input type="date" value={draftFilters.endDate} onChange={(event) => setDraftFilters({ ...draftFilters, endDate: event.target.value })} /></label>
@@ -547,6 +617,12 @@ export function ProductionSchedulePage() {
       {error ? <div className="state state--error">{error}</div> : null}
 
       <section className="schedule-summary">
+        <article className={pendingReviews.length?'is-warning':''}>
+          <button className="link-button" disabled={!pendingReviews.length} onClick={()=>{
+            inspectLoad(pendingReviews,'待复核工序');
+            requestAnimationFrame(()=>document.getElementById('review-items')?.scrollIntoView());
+          }}>待复核工序</button><strong>{pendingReviews.length}</strong><small>当前筛选范围 · 查看明细</small>
+        </article>
         <article><span>已排工艺卡</span><strong>{overview?.totalCardCount ?? 0}</strong><small>当前有效批准版本</small></article>
         <article><span>计划工序</span><strong>{overview?.totalOperationCount ?? 0}</strong><small>仅统计已填写时间</small></article>
         <article><span>按期或提前</span><strong>{comparisonSummary.onTime}</strong><small>已填写实际完成时间</small></article>
@@ -571,7 +647,7 @@ export function ProductionSchedulePage() {
       {loadSelection ? (
         <section className="panel schedule-load-detail">
           <div className="panel__header"><div><h3>{loadSelection.title}</h3><span>共 {loadSelection.items.length} 道在排工序，选择一项登记实际进度</span></div><button type="button" className="button button--ghost button--small" onClick={() => setLoadSelection(null)}>收起</button></div>
-          <div className="schedule-load-detail__items">
+          <div className="schedule-load-detail__items" id="review-items">
             {loadSelection.items.map((item) => (
               <button type="button" key={`${item.card.id}-${item.operation.operationCode}`} onClick={() => selectOperation(item)}>
                 <span><strong>{item.card.planNumber}</strong><em>{getScheduleComparison(item.operation).label}</em></span>
@@ -587,6 +663,17 @@ export function ProductionSchedulePage() {
         <section className="panel schedule-progress-panel">
           <div className="panel__header"><div><h3>排产与实际进度登记</h3><span>{selected.card.planNumber} · {selected.card.productName} · {selected.operation.operationName}</span></div><button type="button" className="button button--ghost button--small" onClick={() => navigate(`/cards/${selected.card.id}/print`, { state: { listReturnTo: `/production-schedule?${searchParams.toString()}` } })}>查看工艺卡</button></div>
           <div className="schedule-progress-context"><span>生产部门<strong>{selected.operation.department || '未填写'}</strong></span><span>计划区间<strong>{selected.operation.plannedStartDate || '-'} 至 {selected.operation.plannedEndDate || '-'}</strong></span>{selected.operation.hasDateIssue ? <em>工序交付日期早于前序工序，已按单日显示，请核对。</em> : null}</div>
+          {selected.operation.progress.reviewRequired && <>
+            <ReviewChanges key={selected.card.id} id={selected.card.id}/>
+            {selected.card.canMaintain && <div className="toolbar">
+              <button className="button button--primary" disabled={saving} onClick={()=>void saveProgress(selected.operation.progress)}>确认沿用原进度</button>
+              <button className="button" disabled={saving} onClick={()=>{
+                setProgressDraft({...emptyProgress(),updatedAt:selected.operation.progress.updatedAt,reviewRequired:true});
+                document.querySelector<HTMLInputElement>('.schedule-entry-group input')?.focus();
+              }}>重新登记</button>
+              <small>重新登记仅清空输入框，保存后生效。</small>
+            </div>}
+          </>}
           {selectedComparison ? (
             <div className={`schedule-comparison comparison-${selectedComparison.tone}`}>
               <div><span>系统复核结论</span><strong>{selectedComparison.label}</strong></div>

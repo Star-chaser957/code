@@ -59,6 +59,7 @@ function readListFilters(searchParams: URLSearchParams): ProcessCardListFilters 
     operationCode: searchParams.get('operationCode') ?? '',
     heatTreatmentType: searchParams.get('heatTreatmentType') ?? '',
     status: status in CARD_STATUS_LABELS ? (status as CardWorkflowStatus) : '',
+    history: searchParams.get('history') === 'all' ? 'all' : '',
     sortBy: sortBy && SORT_FIELDS.has(sortBy) ? sortBy : DEFAULT_LIST_FILTERS.sortBy,
     sortDirection: sortDirection === 'asc' || sortDirection === 'desc' ? sortDirection : 'desc',
     page: readPositiveInteger(searchParams.get('page'), 1),
@@ -79,6 +80,7 @@ function writeListFilters(filters: ProcessCardListFilters) {
     'operationCode',
     'heatTreatmentType',
     'status',
+    'history',
   ] as const;
 
   textFields.forEach((field) => {
@@ -115,7 +117,7 @@ export function ListPage() {
     () => new Map(definitions.map((item) => [item.code, item.name])),
     [definitions],
   );
-  const allVisibleIds = useMemo(() => cards.map((item) => item.id), [cards]);
+  const allVisibleIds = useMemo(() => cards.filter(item => item.status === 'approved').map(item => item.id), [cards]);
   const allVisibleSelected =
     allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.includes(id));
 
@@ -129,6 +131,13 @@ export function ListPage() {
         return;
       }
       setCards(response.items);
+      const returnId = sessionStorage.getItem('cards-return-row');
+      if (returnId && response.items.some(item=>item.id===returnId)) {
+        requestAnimationFrame(()=> {
+          document.getElementById('card-row-'+returnId)?.scrollIntoView({block:'center'});
+          sessionStorage.removeItem('cards-return-row');
+        });
+      }
       setPagination({
         page: response.page,
         pageSize: response.pageSize,
@@ -171,6 +180,7 @@ export function ListPage() {
       operationCode: filters.operationCode,
       heatTreatmentType: filters.heatTreatmentType,
       status: filters.status,
+      history: filters.history,
       sortBy: filters.sortBy,
       sortDirection: filters.sortDirection,
       page: filters.page,
@@ -178,6 +188,7 @@ export function ListPage() {
     });
   }, [
     deferredKeyword,
+    filters.history,
     filters.customerCode,
     filters.deliveryDate,
     filters.heatTreatmentType,
@@ -214,6 +225,7 @@ export function ListPage() {
   };
 
   const openPreview = (id: string) => {
+    sessionStorage.setItem('cards-return-row',id);
     const currentSearchParams = writeListFilters(filters);
     navigate(`/cards/${id}/print`, {
       state: { listReturnTo: `${location.pathname}?${currentSearchParams.toString()}` },
@@ -254,11 +266,14 @@ export function ListPage() {
   };
 
   const handleVoid = async (id: string) => {
-    if (!window.confirm('确认将这张工艺卡作废吗？作废后会保留留痕，但不能再编辑。')) {
-      return;
+    const reason = window.prompt('作废后本版退出排程，旧版不会自动恢复。请输入作废原因：');
+    if (reason === null) return;
+    if (!reason.trim()) return setError('作废原因不能为空。');
+    try {
+      await api.voidProcessCard(id, reason.trim(), cards.find(c => c.id === id)!.updatedAt);
+    } catch (e) {
+      return setError(e instanceof Error ? e.message : '作废失败');
     }
-
-    await api.voidProcessCard(id);
     await loadCards({ ...filters, keyword: deferredKeyword });
   };
 
@@ -267,7 +282,7 @@ export function ListPage() {
       return;
     }
     try {
-      await api.performApprovalAction(id, { action: 'withdraw_review', comment: '' });
+      await api.performApprovalAction(id, { action: 'withdraw_review', comment: '', expectedUpdatedAt: cards.find(c => c.id === id)?.updatedAt });
       navigate(`/cards/${id}/edit`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '撤回审核失败');
@@ -294,6 +309,8 @@ export function ListPage() {
 
     try {
       const selectedCards = await Promise.all(selectedIds.map((id) => api.getProcessCard(id)));
+      await api.batchExport({ids:selectedIds});
+      if (selectedCards.some(c => c.status !== 'approved' || c.effectiveVersion?.id !== c.id)) throw new Error('请选择有效批准版。');
       await exportProcessCardsZip({
         cards: selectedCards,
         definitions,
@@ -326,7 +343,8 @@ export function ListPage() {
           <button type="button" className="button" onClick={toggleSelectAllVisible} disabled={cards.length === 0}>
             {allVisibleSelected ? '取消全选当前页' : '全选当前页'}
           </button>
-          <button type="button" className="button" onClick={() => void handleBatchExport()} disabled={exporting}>
+          <label><input type="checkbox" checked={filters.history === 'all'} onChange={e=>updateFilter({history:e.target.checked?'all':'',status:''})}/> 显示历史和作废</label>
+          <button type="button" className="button" onClick={() => void handleBatchExport()} disabled={exporting || !selectedIds.length}>
             {exporting ? '导出中...' : '批量导出'}
           </button>
         </div>
@@ -476,7 +494,7 @@ export function ListPage() {
         {error ? <div className="state state--error">{error}</div> : null}
         {batchHint ? <div className="state">{batchHint}</div> : null}
 
-        <div className="table-wrap">
+        <div className="table-wrap v11-list">
           <table className="data-table process-card-table">
             <thead>
               <tr>
@@ -501,17 +519,19 @@ export function ListPage() {
             </thead>
             <tbody>
               {cards.map((item) => (
-                <tr key={item.id}>
+                <tr key={item.id} id={'card-row-'+item.id}>
                   <td data-label="选择">
                     <input
                       type="checkbox"
                       checked={selectedIds.includes(item.id)}
+                      disabled={item.status !== 'approved'}
+                      title={item.status !== 'approved' ? '仅有效批准版可导出' : '选择导出'}
                       onChange={() => toggleSelected(item.id)}
                     />
                   </td>
                   <td data-label="计划单号">
                     {item.planNumber}
-                    {item.versionNo > 1 ? <span className="version-badge">V{item.versionNo}</span> : null}
+                    <span className="version-badge">V{item.versionNo}</span>
                   </td>
                   <td data-label="产品信息">
                     <strong>{item.productName}</strong>
@@ -521,7 +541,7 @@ export function ListPage() {
                     {item.customerCode}
                   </td>
                   <td data-label="状态">
-                    {CARD_STATUS_LABELS[item.status]}
+                    <span className={`v11-status v11-${item.status}`}>{item.status==='approved'?'当前有效':CARD_STATUS_LABELS[item.status]}</span>
                     {item.lastReturnComment ? <div className="table-note">{item.lastReturnComment}</div> : null}
                   </td>
                   <td data-label="当前处理人">{item.currentHandlerName || '-'}</td>
@@ -565,12 +585,12 @@ export function ListPage() {
                         撤回审核
                       </button>
                     ) : null}
-                    {isAdmin && item.status !== 'voided' ? (
+                    {isAdmin && !['voided', 'superseded'].includes(item.status) ? (
                       <button type="button" className="link-button" onClick={() => void handleVoid(item.id)}>
                         作废
                       </button>
                     ) : null}
-                    {isAdmin ? (
+                    {isAdmin && item.status === 'draft' ? (
                       <button
                         type="button"
                         className="link-button danger"

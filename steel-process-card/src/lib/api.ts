@@ -210,6 +210,12 @@ export const api = {
 
   getProcessCard: async (id: string) => request<ProcessCardPayload>(`/api/process-cards/${id}`),
 
+  scheduleHistory: (keyword: string) => request<{more:boolean; items:Array<{
+    id:string; plan_number:string; product_name:string; material:string; specification:string;
+    version_no:number; operation:string; status:string; updated_at:string; scheduled:string;
+    actual:string; weight:string; output:string; note:string; operator:string;
+  }> }>(`/api/production-schedule/history?keyword=${encodeURIComponent(keyword)}`),
+
   getProductionSchedule: async (filters: ProductionScheduleFilters) => {
     const query = new URLSearchParams();
     Object.entries(filters).forEach(([key, value]) => {
@@ -231,11 +237,6 @@ export const api = {
   getCardProductionPlan: async (id: string) =>
     request<{ item: ProductionPlanAttachment | null }>(`/api/process-cards/${id}/production-plan`),
 
-  linkProductionPlanToCard: async (cardId: string, productionPlanId: string) =>
-    request<{ item: ProductionPlanAttachment | null }>(`/api/process-cards/${cardId}/production-plan`, {
-      method: 'PUT',
-      body: JSON.stringify({ productionPlanId }),
-    }),
 
   listHeatTreatmentRecipes: async (filters: {
     keyword?: string;
@@ -291,6 +292,9 @@ export const api = {
       `/api/production-plans/match?planNumber=${encodeURIComponent(planNumber.trim())}`,
     ),
 
+  planHistory: (id:string) => request<Array<ProductionPlanAttachment & {
+    current:boolean; cards:Array<{id:string;version_no:number;product_name:string;material:string}>
+  }>>(`/api/production-plans/${id}/history`),
   getProductionPlanContent: async (id: string) =>
     requestBlob(`/api/production-plans/${id}/content`),
 
@@ -364,8 +368,9 @@ export const api = {
       method: 'DELETE',
     }),
 
-  voidProcessCard: async (id: string) =>
+  voidProcessCard: async (id: string, reason: string, expectedUpdatedAt: string) =>
     request<ProcessCardPayload>(`/api/process-cards/${id}/void`, {
+      body: JSON.stringify({reason, expectedUpdatedAt}),
       method: 'POST',
     }),
 

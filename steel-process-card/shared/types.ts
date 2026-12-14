@@ -118,6 +118,9 @@ export type ProcessCardRevisionDiff = {
 };
 
 export type ProcessCardPayload = {
+  effectiveVersion?: { id: string; versionNo: number } | null;
+  planFileKey?: string;
+  planAttachment?: ProductionPlanAttachment | null;
   id?: string;
   cardNo: string;
   planNumber: string;
@@ -166,6 +169,7 @@ export type ProcessCardPayload = {
 };
 
 export type ProcessCardListFilters = {
+  history?: 'all' | '';
   keyword?: string;
   planNumber?: string;
   customerCode?: string;
@@ -440,6 +444,7 @@ export type LoginResponse = {
 };
 
 export type ApprovalActionRequest = {
+  expectedUpdatedAt?: string;
   action: ApprovalAction;
   comment?: string;
 };
@@ -449,6 +454,7 @@ export type NextPendingApprovalResponse = {
 };
 
 export type ProductionPlanAttachment = {
+  fileKey: string;
   id: string;
   planNumber: string;
   fileName: string;
@@ -481,6 +487,7 @@ export type ProductionProgressStatus =
   | 'delayed';
 
 export type ProductionOperationProgress = {
+  reviewRequired?: boolean;
   status: ProductionProgressStatus;
   scheduledQuantity: string;
   scheduledStartDate: string;
@@ -541,6 +548,7 @@ export type ProductionScheduleFilters = {
 };
 
 export type ProductionProgressUpdateRequest = {
+  expectedUpdatedAt: string;
   cardId: string;
   operationCode: string;
   status: ProductionProgressStatus;

@@ -10,6 +10,22 @@ const loginSchema = z.object({
 });
 
 export const authRoutes: FastifyPluginAsync = async (fastify) => {
+  fastify.post('/desktop-ticket', async (request, reply) => {
+    reply.header('Cache-Control','no-store');
+    const user=await requireAuth(request,reply);
+    if(!user)return;
+    const {target}=z.object({target:z.string().max(128)}).parse(request.body);
+    return repository.issueDesktopTicket(user,getBearerToken(request)!,target);
+  });
+
+  fastify.post('/desktop-exchange', async (request, reply) => {
+    reply.header('Cache-Control','no-store');
+    const parsed=z.object({ticket:z.string().regex(/^[a-f0-9]{64}$/)}).safeParse(request.body);
+    const result=parsed.success ? await repository.exchangeDesktopTicket(parsed.data.ticket,request.ip) : null;
+    if(!result)return reply.code(401).send({message:'链接已失效或待办已变更，请从桌面助手重新打开。'});
+    return result;
+  });
+
   fastify.post('/login', async (request, reply) => {
     const payload = loginSchema.parse(request.body as LoginRequest);
 

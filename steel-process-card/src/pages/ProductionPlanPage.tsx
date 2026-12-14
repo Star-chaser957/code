@@ -18,6 +18,37 @@ function validateFile(file: File) {
   return '';
 }
 
+function FileHistory({item}:{item:ProductionPlanAttachment}) {
+  const [preview,setPreview] = useState<{url:string;type:string}>();
+  useEffect(()=>()=>{ if (preview) URL.revokeObjectURL(preview.url); },[preview]);
+  const [rows,setRows] = useState<Awaited<ReturnType<typeof api.planHistory>>>();
+  const [error,setError] = useState('');
+  return <details className="v11-files" onToggle={event=>{
+    if (!event.currentTarget.open) return;
+    setError('');
+    void api.planHistory(item.id).then(setRows).catch(()=>setError('读取失败，请重新展开'));
+  }}>
+    <summary>附件历史</summary>
+    <ProductionPlanPreviewDialog open={!!preview} previewUrl={preview?.url ?? ''} mimeType={preview?.type ?? ''}
+      fileName={item.planNumber} onClose={()=>setPreview(undefined)} />
+    {error || (rows ? rows.map((row,index)=><div key={row.fileKey}>
+      <button className="link-button" type="button" onClick={async()=>{
+        try {
+          const blob = await api.getProductionPlanContent(row.fileKey);
+          setPreview({url:URL.createObjectURL(blob),type:row.mimeType});
+        } catch { setError('无法查看文件，请核对附件备份。'); }
+      }}>
+        查看 V{rows.length-index}{row.current?'（当前）':''}
+      </button>
+      <small>{row.uploadedByName} · {new Date(row.createdAt).toLocaleString('zh-CN')}</small>
+      {!row.cards.length && <small>未关联工艺卡</small>}
+      {row.cards.map(c=><a key={c.id} href={`/cards/${c.id}/print`} target="_blank" rel="noreferrer">
+        {c.product_name} · {c.material} · 工艺卡 V{c.version_no}
+      </a>)}
+    </div>) : '正在读取…')}
+  </details>;
+}
+
 export function ProductionPlanPage() {
   const { user, isAdmin, hasWorkflowRole } = useAuth();
   const { pushToast } = useToast();
@@ -185,7 +216,7 @@ export function ProductionPlanPage() {
               editable
               onSelect={selectPendingFile}
               onDelete={() => setPendingFile(null)}
-              onOpen={() => pendingFile && setPreviewItem({ id: 'pending', planNumber, fileName: pendingFile.name, mimeType: pendingFile.type, size: pendingFile.size, uploadedByName: user?.displayName || '', createdAt: new Date().toISOString(), linkedCardCount: 0 })}
+              onOpen={() => pendingFile && setPreviewItem({ fileKey: '', id: 'pending', planNumber, fileName: pendingFile.name, mimeType: pendingFile.type, size: pendingFile.size, uploadedByName: user?.displayName || '', createdAt: new Date().toISOString(), linkedCardCount: 0 })}
             />
             <div className="toolbar production-plan-upload-actions"><button type="button" className="button button--primary" disabled={saving} onClick={() => void handleUpload()}>{saving ? '正在上传...' : '上传并保存'}</button></div>
           </div>
@@ -200,6 +231,7 @@ export function ProductionPlanPage() {
               <article className="production-plan-library__item" key={item.id}>
                 <div className="production-plan-library__heading"><div><strong>{item.planNumber}</strong><button type="button" className={`production-plan-link-count ${item.linkedCardCount > 0 ? 'has-links' : ''}`} onClick={() => setRelationItem(item)}>已关联 <b>{item.linkedCardCount}</b> 张工艺卡<small>点击查看</small></button></div><small>{new Date(item.createdAt).toLocaleDateString('zh-CN')}</small></div>
                 <ProductionPlanAttachmentPanel attachment={item} previewUrl={previewUrls[item.id] || ''} compact onOpen={() => setPreviewItem(item)} />
+                <FileHistory key={item.fileKey} item={item} />
                 {canManage ? <div className="toolbar production-plan-library__actions"><label className="button button--ghost button--small">替换附件<input type="file" accept="image/png,image/jpeg,image/webp,application/pdf" hidden disabled={saving} onChange={(event) => void handleReplace(item, event.target.files?.[0])} /></label><button type="button" className="button button--danger-ghost button--small" disabled={saving || item.linkedCardCount > 0} title={item.linkedCardCount > 0 ? '已关联工艺卡，不能删除' : ''} onClick={() => void handleDelete(item)}>删除</button></div> : null}
               </article>
             ))}

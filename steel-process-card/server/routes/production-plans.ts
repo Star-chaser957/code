@@ -32,6 +32,10 @@ function readUploadHeaders(request: FastifyRequest) {
 }
 
 export const productionPlanRoutes: FastifyPluginAsync = async (fastify) => {
+  fastify.get('/:id/history', async (request,reply) => {
+    if (!await requireAuth(request,reply)) return;
+    return repository.planHistory((request.params as {id:string}).id);
+  });
   fastify.get('/', async (request, reply) => {
     const user = await requireAuth(request, reply);
     if (!user) {
@@ -65,7 +69,7 @@ export const productionPlanRoutes: FastifyPluginAsync = async (fastify) => {
       return;
     }
     const { id } = request.params as { id: string };
-    const attachment = repository.getProductionPlanRecord(id);
+    const attachment = repository.getPlanFile(id) ?? repository.getProductionPlanRecord(id);
     if (!attachment) {
       reply.code(404);
       return { message: '生产计划单附件不存在。' };
@@ -110,9 +114,6 @@ export const productionPlanRoutes: FastifyPluginAsync = async (fastify) => {
         user,
         request.ip,
       );
-      if (saved.previousStoredName && saved.previousStoredName !== storedName) {
-        await rm(path.join(appConfig.uploadDir, saved.previousStoredName), { force: true });
-      }
       return { item: saved.item };
     } catch (error) {
       await rm(path.join(appConfig.uploadDir, storedName), { force: true });

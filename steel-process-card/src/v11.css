@@ -1,0 +1,40 @@
+.print-page { position:relative }
+.v11-watermark {
+  position:absolute; z-index:5; left:0; right:0; top:43%;
+  transform:rotate(-27deg); color:rgba(175,34,28,.31); font-size:36px;
+  text-align:center; font-weight:800; pointer-events:none;
+  print-color-adjust:exact; -webkit-print-color-adjust:exact;
+}
+.v11-warning {background:#fff6eb;color:#913811;border-left:4px solid #c05621;padding:12px 16px;overflow-wrap:anywhere}
+.v11-warning a {margin-left:12px;text-decoration:underline}
+.v11-change {display:grid;grid-template-columns:1fr 2fr 2fr;gap:10px;padding:8px 0;border-top:1px solid #f4dcc3}
+.v11-files {padding:8px 0;border-top:1px solid #dce6df;font-size:14px}
+.v11-files summary {cursor:pointer;color:#226749;font-weight:600}
+.v11-files>div {display:grid;gap:5px;margin-top:8px;justify-items:start}
+.v11-files a {color:#245e8b;text-decoration:underline}
+.v11-status {display:inline-block;white-space:nowrap;border-radius:5px;padding:3px 6px;color:#79510a;background:#fff2ce}
+.v11-approved {color:#17583f;background:#e0f3e9}
+.v11-voided,.v11-status[class*="rejected"] {color:#9b3027;background:#ffe8e3}
+.v11-superseded,.v11-draft {color:#495868;background:#edf1f5}
+.v11-locate {position:sticky;top:0;z-index:8;display:flex;gap:6px;overflow-x:auto;padding:7px;background:#eff5f1;border-bottom:1px solid #bcd5c7}
+.v11-locate button {flex:none;border:1px solid #cdded5;padding:5px 10px;color:#285443;background:white;border-radius:6px;cursor:pointer}
+.v11-locate button:hover,.v11-locate button:first-child {color:white;background:#26674e}
+.operation-card {scroll-margin-top:70px}
+@media screen and (min-width:850px) {
+  .v11-list {max-height:68vh}
+  .v11-list thead th {position:sticky;top:0;z-index:3;background:#edf4ef}
+}
+@media screen and (max-width:1400px) {
+  .v11-list .data-table :is(td,th) {padding:8px 6px;font-size:13px}
+  .schedule-summary {grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .schedule-summary article {padding:9px 12px}
+}
+@media screen and (max-width:710px) {
+  .schedule-summary {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .v11-change {grid-template-columns:1fr}
+}
+.v11-unchecked {display:none}
+@media print {
+  .v11-locate {display:none}
+  body:not(.v11-print-verified) .v11-unchecked {display:block}
+}

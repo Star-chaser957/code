@@ -21,6 +21,10 @@ export function PrintTemplate({
 
   return (
     <div className="print-page">
+      {card.status==='approved' && card.effectiveVersion?.id===card.id &&
+        <div className="v11-watermark v11-unchecked">未核验 · 请使用页面打印按钮</div>}
+      {(card.status !== 'approved' || (card.effectiveVersion !== undefined && card.effectiveVersion?.id !== card.id)) &&
+        <div className="v11-watermark">{card.status === 'voided' ? '已作废' : card.status === 'superseded' || card.status === 'approved' ? '历史版本' : '未批准'} · 禁止用于生产</div>}
       <header className="print-header">
         <div className="print-brand">
           <img src={logoSrc} alt="Steel Process Card" />

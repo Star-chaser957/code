@@ -7,6 +7,7 @@ import {
   CARD_STATUS_LABELS,
 } from '../../shared/types';
 import { useAuth } from '../auth/AuthProvider';
+import { isDesktopTab } from '../lib/auth-store';
 import { ReturnReasonDialog } from '../components/ReturnReasonDialog';
 import { ProductionPlanAttachmentPanel, ProductionPlanPreviewDialog } from '../components/ProductionPlanAttachmentPanel';
 import { useToast } from '../components/ToastProvider';
@@ -58,16 +59,15 @@ export function PrintPage() {
 
     const load = async () => {
       try {
-        const [definitionResponse, detail, diff, attachmentResponse] = await Promise.all([
+        const [definitionResponse, detail, diff] = await Promise.all([
           api.getOperationDefinitions(),
           api.getProcessCard(id),
           api.getProcessCardRevisionDiff(id),
-          api.getCardProductionPlan(id),
         ]);
         setDefinitions(definitionResponse.items);
         setCard(detail);
         setRevisionDiff(diff);
-        setProductionPlan(attachmentResponse.item);
+        setProductionPlan(detail.planAttachment ?? null);
         setError('');
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : '打印预览加载失败');
@@ -86,7 +86,7 @@ export function PrintPage() {
     }
 
     setProductionPlanLoading(true);
-    void api.getProductionPlanContent(productionPlan.id)
+    void api.getProductionPlanContent(productionPlan.fileKey)
       .then((blob) => {
         objectUrl = URL.createObjectURL(blob);
         if (active) {
@@ -165,10 +165,11 @@ export function PrintPage() {
       }
 
       const updated = await api.performApprovalAction(card.id, {
+        expectedUpdatedAt: card.updatedAt,
         action,
         comment: approvalComment.trim(),
       });
-      setCard(updated);
+      setCard(updated.status==='approved' ? {...updated,effectiveVersion:{id:updated.id!,versionNo:updated.versionNo}} : updated);
       setApprovalComment('');
       setMessage(`流程动作“${APPROVAL_ACTION_LABELS[action]}”已完成。`);
       pushToast({
@@ -277,6 +278,7 @@ export function PrintPage() {
       <div className="print-toolbar no-print">
         <div>
           <h2>{card.planNumber || '工艺卡预览'}</h2>
+          {isDesktopTab() && <strong className="v11-status v11-approved">助手独立会话 · 当前操作人：{user?.displayName}（{user?.username}）</strong>}
           <p><strong>V{card.versionNo}</strong><span className="review-status-badge">{CARD_STATUS_LABELS[card.status]}</span>{card.currentHandlerName ? `当前处理人：${card.currentHandlerName}` : ''}</p>
         </div>
         <div className="review-toolbar-actions">
@@ -290,12 +292,27 @@ export function PrintPage() {
             <span>{Math.round(previewScale * 100)}%</span>
           </div>
           <button type="button" className="button button--ghost" onClick={() => void handleFullscreen()}>全屏审阅</button>
-          <button type="button" className="button button--primary" onClick={() => window.print()}>
+          {card.status === 'approved' && card.effectiveVersion?.id === card.id &&
+          <button type="button" className="button button--primary" onClick={async () => {
+            try {
+              await api.batchExport({ids:[card.id!]});
+              document.body.classList.add('v11-print-verified');
+              try { window.print(); }
+              finally { document.body.classList.remove('v11-print-verified'); }
+            } catch(e) {
+              setError(e instanceof Error ? e.message : '无法核验有效版本');
+              void api.getProcessCard(card.id!).then(setCard).catch(()=>undefined);
+            }
+          }}>
             打印 / 导出 PDF
-          </button>
+          </button>}
         </div>
       </div>
 
+      {['superseded','voided'].includes(card.status) && <div className="v11-warning no-print">
+        V{card.versionNo} {card.status==='voided' ? card.lastReturnComment || '已作废' : '已被替代'}，禁止用于生产。
+        {card.effectiveVersion && <Link to={`/cards/${card.effectiveVersion.id}/print`} state={{listReturnTo}}>查看当前有效版 V{card.effectiveVersion.versionNo}</Link>}
+      </div>}
       {message ? <div className="state no-print">{message}</div> : null}
       {error ? <div className="state state--error no-print">{error}</div> : null}
 

@@ -200,12 +200,9 @@ export function EditorPage() {
         setHeatTreatmentRecipes(heatTreatmentResponse.items);
 
         if (id) {
-          const [detail, attachmentResponse] = await Promise.all([
-            api.getProcessCard(id),
-            api.getCardProductionPlan(id),
-          ]);
+          const detail = await api.getProcessCard(id);
           setCard({ ...detail, remark: '', operations: detail.operations.map((operation) => ({ ...operation, taxInclusivePrice: operation.taxInclusivePrice ?? '', priceUnit: operation.priceUnit || 'kg' })) });
-          setProductionPlan(attachmentResponse.item);
+          setProductionPlan(detail.planAttachment ?? null);
         } else {
           const emptyCard = createEmptyProcessCard(definitionResponse.items);
           emptyCard.createdByUserId = user?.id ?? '';
@@ -234,7 +231,7 @@ export function EditorPage() {
     const loadPreview = async () => {
       try {
         if (productionPlan) {
-          objectUrl = URL.createObjectURL(await api.getProductionPlanContent(productionPlan.id));
+          objectUrl = URL.createObjectURL(await api.getProductionPlanContent(productionPlan.fileKey));
         }
         if (active) {
           setProductionPlanPreviewUrl(objectUrl);
@@ -255,15 +252,6 @@ export function EditorPage() {
     };
   }, [productionPlan]);
 
-  useEffect(() => {
-    if (!card) {
-      return;
-    }
-    const matched = productionPlans.find((item) => item.planNumber === card.planNumber.trim()) ?? null;
-    if (matched?.id !== productionPlan?.id) {
-      setProductionPlan(matched);
-    }
-  }, [card, productionPlan?.id, productionPlans]);
 
   useEffect(() => {
     const customerCode = card?.customerCode.trim() ?? '';
@@ -442,12 +430,9 @@ export function EditorPage() {
   };
 
   const persistCard = async (currentCard: ProcessCardPayload) => {
-    const payload = { ...currentCard, remark: '' };
+    const payload = { ...currentCard, remark: '', planFileKey: productionPlan?.fileKey ?? '' };
     const saved =
       isEditMode && id ? await api.updateProcessCard(id, payload) : await api.createProcessCard(payload);
-    if (saved.id) {
-      await api.linkProductionPlanToCard(saved.id, productionPlan?.id ?? '');
-    }
     setCard({ ...saved, remark: '' });
 
     if (!isEditMode) {
@@ -505,6 +490,7 @@ export function EditorPage() {
       }
 
       const updated = await api.performApprovalAction(latest.id!, {
+        expectedUpdatedAt: latest.updatedAt,
         action,
         comment: approvalComment.trim(),
       });
@@ -571,6 +557,7 @@ export function EditorPage() {
       }
 
       const updated = await api.performApprovalAction(latest.id!, {
+        expectedUpdatedAt: latest.updatedAt,
         action,
         comment: approvalComment.trim(),
       });
@@ -737,9 +724,13 @@ export function EditorPage() {
                       type={field.type === 'date' ? 'date' : 'text'}
                       disabled={!canEdit}
                       value={card[field.key] as string}
-                      onChange={(event) =>
-                        setCard((current) => current && { ...current, [field.key]: event.target.value })
-                      }
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        if (field.key === 'planNumber' && productionPlan?.planNumber !== value.trim()) {
+                          setProductionPlan(productionPlans.find(item => item.planNumber === value.trim()) ?? null);
+                        }
+                        setCard(current => current && { ...current, [field.key]: value });
+                      }}
                     />
                   )}
                 </label>
@@ -792,10 +783,10 @@ export function EditorPage() {
               <label className="field">
                 <span>关联生产计划单</span>
                 <select
-                  value={productionPlan?.id ?? ''}
+                  value={productionPlan?.fileKey ?? ''}
                   disabled={!canEdit}
                   onChange={(event) => {
-                    const selected = productionPlans.find((item) => item.id === event.target.value) ?? null;
+                    const selected = productionPlans.find((item) => item.fileKey === event.target.value) ?? null;
                     setProductionPlan(selected);
                     if (selected) {
                       setCard((current) => current && { ...current, planNumber: selected.planNumber });
@@ -803,8 +794,10 @@ export function EditorPage() {
                   }}
                 >
                   <option value="">未关联</option>
+                  {productionPlan && !productionPlans.some(item => item.fileKey === productionPlan.fileKey) &&
+                    <option value={productionPlan.fileKey}>{productionPlan.planNumber}（原附件，选择同号可换新版）</option>}
                   {productionPlans.map((item) => (
-                    <option key={item.id} value={item.id}>{item.planNumber}</option>
+                    <option key={item.id} value={item.fileKey}>{item.planNumber}</option>
                   ))}
                 </select>
               </label>
@@ -912,6 +905,14 @@ export function EditorPage() {
           </section>
 
           <section className="stack stack--compact" id="operation-details">
+            {enabledOperations.length>0 && <nav className="v11-locate" aria-label="工序快速定位">
+              <button type="button" onClick={()=>document.getElementById('operation-picker')?.scrollIntoView()}>工序启用</button>
+              {enabledOperations.map((op,i)=>{
+                const def = definitions.find(d=>d.code===op.operationCode);
+                return def && <button type="button" key={op.operationCode} onClick={()=>
+                  document.getElementById('operation-'+op.operationCode)?.scrollIntoView()}>{i+1} {getOperationDisplayName(op,def)}</button>;
+              })}
+            </nav>}
             {enabledOperations.length === 0 ? (
               <div className="state">请先选择需要启用的工序，已启用工序会显示在这里供你填写。</div>
             ) : null}

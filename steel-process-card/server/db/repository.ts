@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import dayjs from 'dayjs';
@@ -6,6 +6,13 @@ import isoWeek from 'dayjs/plugin/isoWeek.js';
 import { z } from 'zod';
 import { appConfig, projectRoot } from '../config';
 import { createDatabaseClient } from './client';
+import { migrateScheduleVersions, transitionSchedule } from './schedule-version';
+
+const effectiveScheduleCard = `c.status = 'approved' AND NOT EXISTS (
+  SELECT 1 FROM process_cards newer WHERE newer.business_card_id = c.business_card_id
+    AND newer.status = 'approved' AND (newer.version_no > c.version_no
+      OR (newer.version_no = c.version_no AND newer.id > c.id))
+)`;
 import { createDemoProcessCard, createEmptyOperation, PROCESS_CATALOG } from '../../shared/process-catalog';
 import type {
   ApprovalAction,
@@ -73,6 +80,8 @@ dayjs.extend(isoWeek);
 const recordSchema = z.record(z.string(), z.string());
 
 const processCardSchema = z.object({
+  updatedAt: z.string().optional(),
+  planFileKey: z.string().optional(),
   id: z.string().optional(),
   cardNo: z.string(),
   planNumber: z.string(),
@@ -205,6 +214,7 @@ const auditLogFiltersSchema = z.object({
 });
 
 const approvalActionSchema = z.object({
+  expectedUpdatedAt: z.string().optional(),
   action: z.enum([
     'submit_confirm',
     'return_prepare',
@@ -228,6 +238,7 @@ const productionProgressUpdateSchema = z.object({
   cardId: z.string().trim().min(1),
   operationCode: z.string().trim().min(1),
   status: z.enum(['not_started', 'in_progress', 'completed', 'paused', 'delayed']),
+  expectedUpdatedAt: z.string().default(''),
   scheduledQuantity: z.string().trim().refine((value) => value === '' || (/^\d+(\.\d+)?$/.test(value) && Number.isFinite(Number(value))), '排产重量请输入非负数。').default(''),
   scheduledStartDate: z.string().trim(),
   scheduledEndDate: z.string().trim(),
@@ -333,6 +344,7 @@ type DetailRow = {
 };
 
 type ProductionScheduleRow = {
+  business_card_id: string;
   prepared_user_id: string;
   card_id: string;
   source_card_id: string;
@@ -354,6 +366,7 @@ type ProductionScheduleRow = {
 };
 
 type ProductionProgressRow = {
+  review_required: number;
   business_card_id: string;
   operation_code: string;
   status: ProductionScheduleOperation['progress']['status'];
@@ -1004,7 +1017,32 @@ export class ProcessCardRepository {
     this.sqlite.exec(schema);
     this.ensureWorkflowSchema();
     this.ensureSystemSchema();
+    this.ensureColumn('sessions','desktop_parent',"TEXT NOT NULL DEFAULT ''");
+    this.sqlite.exec(`CREATE TABLE IF NOT EXISTS desktop_tickets (
+      digest TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+      target TEXT NOT NULL, expires_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_desktop_expiry ON desktop_tickets(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_desktop_parent ON desktop_tickets(parent);`);
+    this.ensureColumn('process_cards', 'business_card_id', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('production_operation_progress', 'review_required', 'INTEGER NOT NULL DEFAULT 0');
+    migrateScheduleVersions(this.sqlite);
+    this.sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_cards_created_id ON process_cards(created_at, id);
+      CREATE INDEX IF NOT EXISTS idx_cards_status_created ON process_cards(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_card_ops_route ON card_operations(card_id, enabled, sort_order);
+      CREATE INDEX IF NOT EXISTS idx_cards_replaced ON process_cards(superseded_by_card_id);`);
     this.migrateLegacyProductionPlanAttachments();
+    this.ensureColumn('process_card_plan_links', 'file_key', "TEXT NOT NULL DEFAULT ''");
+    this.sqlite.exec('CREATE INDEX IF NOT EXISTS idx_link_file ON process_card_plan_links(file_key)');
+    this.sqlite.exec(`CREATE TABLE IF NOT EXISTS plan_file_history (
+      file_key TEXT PRIMARY KEY, document_id TEXT NOT NULL, metadata TEXT NOT NULL
+    )`);
+    this.sqlite.transaction(() => {
+      for (const row of this.sqlite.query<ProductionPlanDocumentRow>('SELECT * FROM production_plan_documents d WHERE NOT EXISTS (SELECT 1 FROM plan_file_history h WHERE h.file_key = d.stored_name)')) {
+        this.snapshotPlan(row);
+      }
+      this.sqlite.run("UPDATE process_card_plan_links SET file_key = (SELECT stored_name FROM production_plan_documents WHERE id = production_plan_id) WHERE file_key = ''");
+    });
     this.seedDefinitions(false);
     this.migrateLegacyFormingOperations();
     this.migrateLegacyCustomOperations();
@@ -1942,8 +1980,32 @@ export class ProcessCardRepository {
     return { id: row?.id ?? null };
   }
 
+  private snapshotPlan(row: ProductionPlanDocumentRow) {
+    this.sqlite.run('INSERT INTO plan_file_history(file_key, document_id, metadata) VALUES(?,?,?) ON CONFLICT(file_key) DO NOTHING',
+      [row.stored_name, row.id, JSON.stringify(row)]);
+  }
+
+  planHistory(id: string) {
+    const current = this.getProductionPlanRecord(id);
+    if (!current) throw new Error('计划单不存在。');
+    const cards = this.sqlite.query<{file_key:string;id:string;version_no:number;product_name:string;material:string}>(
+      `SELECT l.file_key,c.id,c.version_no,c.product_name,c.material FROM process_card_plan_links l
+       JOIN process_cards c ON c.id=l.card_id WHERE l.production_plan_id=? ORDER BY c.version_no DESC`, [id]);
+    return this.sqlite.query<{metadata:string}>('SELECT metadata FROM plan_file_history WHERE document_id=?',[id])
+      .map(row => JSON.parse(row.metadata) as ProductionPlanDocumentRow)
+      .sort((a,b)=>b.updated_at.localeCompare(a.updated_at))
+      .map(row=>({...this.toProductionPlanAttachment(row,0),createdAt:row.updated_at,
+        current:row.stored_name===current.stored_name,cards:cards.filter(c=>c.file_key===row.stored_name)}));
+  }
+
+  getPlanFile(key: string): ProductionPlanDocumentRow | null {
+    const [row] = this.sqlite.query<{metadata:string}>('SELECT metadata FROM plan_file_history WHERE file_key = ?', [key]);
+    return row ? JSON.parse(row.metadata) : null;
+  }
+
   private toProductionPlanAttachment(row: ProductionPlanDocumentRow, linkedCount?: number): ProductionPlanAttachment {
     return {
+      fileKey: row.stored_name,
       id: row.id,
       planNumber: row.plan_number,
       fileName: row.original_name,
@@ -1980,6 +2042,10 @@ export class ProcessCardRepository {
     );
     const groups = new Map<string, CardRow[]>();
     for (const card of cards) {
+      if (['voided', 'superseded'].includes(card.status)) {
+        linkedToPlan.delete(card.id);
+        continue;
+      }
       const rootId = this.getBusinessCardRootId(card.id, cardMap);
       groups.set(rootId, [...(groups.get(rootId) || []), card]);
     }
@@ -2019,9 +2085,8 @@ export class ProcessCardRepository {
     const linked: ProductionPlanCardSummary[] = [];
 
     for (const [businessCardId, cards] of groups) {
-      const latest = this.getLatestCardInGroup(cards);
-      const hasCurrentLink = cards.some((card) => linkedToPlan.has(card.id));
-      if (hasCurrentLink) {
+      const latest = this.getLatestCardInGroup(cards.filter(card => linkedToPlan.has(card.id)));
+      if (latest) {
         linked.push(this.toProductionPlanCardSummary(latest, businessCardId));
       }
     }
@@ -2051,18 +2116,9 @@ export class ProcessCardRepository {
   }
 
   getProductionPlanForCard(cardId: string) {
-    const [row] = this.sqlite.query<ProductionPlanDocumentRow>(
-      `
-        SELECT d.*, COUNT(all_links.card_id) AS linked_card_count
-        FROM process_card_plan_links card_link
-        JOIN production_plan_documents d ON d.id = card_link.production_plan_id
-        LEFT JOIN process_card_plan_links all_links ON all_links.production_plan_id = d.id
-        WHERE card_link.card_id = ?
-        GROUP BY d.id
-      `,
-      [cardId],
-    );
-    return row ? this.toProductionPlanAttachment(row) : null;
+    const [link] = this.sqlite.query<{file_key:string}>('SELECT file_key FROM process_card_plan_links WHERE card_id = ?', [cardId]);
+    const row = link && this.getPlanFile(link.file_key);
+    return row ? this.toProductionPlanAttachment(row,1) : null;
   }
 
   listProductionPlans(keyword = '') {
@@ -2078,13 +2134,14 @@ export class ProcessCardRepository {
       `,
       normalizedKeyword ? [`%${normalizedKeyword}%`, `%${normalizedKeyword}%`] : [],
     );
-    const cards = this.sqlite.query<CardRow>('SELECT id, source_card_id FROM process_cards');
+    const cards = this.sqlite.query<CardRow>('SELECT id, source_card_id, status FROM process_cards');
     const cardMap = new Map(cards.map((card) => [card.id, card]));
     const links = this.sqlite.query<{ card_id: string; production_plan_id: string }>(
       'SELECT card_id, production_plan_id FROM process_card_plan_links',
     );
     const counts = new Map<string, Set<string>>();
     for (const link of links) {
+      if (['voided', 'superseded'].includes(cardMap.get(link.card_id)?.status ?? '')) continue;
       const roots = counts.get(link.production_plan_id) ?? new Set<string>();
       roots.add(this.getBusinessCardRootId(link.card_id, cardMap));
       counts.set(link.production_plan_id, roots);
@@ -2126,6 +2183,9 @@ export class ProcessCardRepository {
       throw new Error('该计划单号已经上传，请在原记录中替换附件。');
     }
     const previous = this.getProductionPlanRecord(input.id);
+    if (previous && previous.plan_number !== planNumber && Number(previous.linked_card_count)) {
+      throw new Error('已关联工艺卡的计划单不能更换单号。');
+    }
     const now = new Date().toISOString();
     this.sqlite.transaction(() => {
       this.sqlite.run(
@@ -2145,6 +2205,7 @@ export class ProcessCardRepository {
         `,
         [input.id, planNumber, input.originalName, input.storedName, input.mimeType, input.size, actor.id, actor.displayName, now, now],
       );
+      this.snapshotPlan(this.getProductionPlanRecord(input.id)!);
       this.writeAuditLog({
         category: 'process_card',
         entityType: 'production_plan',
@@ -2160,35 +2221,9 @@ export class ProcessCardRepository {
     await this.sqlite.persist();
     return {
       item: this.getProductionPlanAttachment(input.id),
-      previousStoredName: previous?.stored_name ?? '',
     };
   }
 
-  async linkProductionPlanToCard(cardId: string, productionPlanId: string, actor: AuthUser) {
-    const [card] = this.sqlite.query<CardRow>('SELECT * FROM process_cards WHERE id = ?', [cardId]);
-    if (!card || !getPermissions(card, actor).canEdit) {
-      throw new Error('当前状态下不能修改生产计划单关联。');
-    }
-    if (!productionPlanId) {
-      this.sqlite.run('DELETE FROM process_card_plan_links WHERE card_id = ?', [cardId]);
-      await this.sqlite.persist();
-      return { item: null };
-    }
-    const plan = this.getProductionPlanRecord(productionPlanId);
-    if (!plan) {
-      throw new Error('生产计划单附件不存在。');
-    }
-    this.sqlite.run(
-      `
-        INSERT INTO process_card_plan_links (card_id, production_plan_id, created_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT (card_id) DO UPDATE SET production_plan_id = excluded.production_plan_id
-      `,
-      [cardId, productionPlanId, new Date().toISOString()],
-    );
-    await this.sqlite.persist();
-    return { item: this.getProductionPlanForCard(cardId) };
-  }
 
   async deleteProductionPlanAttachment(id: string, actor: AuthUser, ipAddress = '') {
     if (!isAdmin(actor) && !hasWorkflowRole(actor, 'prepare')) {
@@ -2946,6 +2981,7 @@ export class ProcessCardRepository {
         new Date().toISOString(),
         id,
       ]);
+      this.sqlite.run('DELETE FROM sessions WHERE user_id = ?', [id]);
       this.writeAuditLog({
         category: 'user',
         entityType: 'user',
@@ -2994,6 +3030,7 @@ export class ProcessCardRepository {
         new Date().toISOString(),
         actor.id,
       ]);
+      this.sqlite.run('DELETE FROM sessions WHERE user_id = ?', [actor.id]);
       this.writeAuditLog({
         category: 'user',
         entityType: 'user',
@@ -3187,7 +3224,7 @@ export class ProcessCardRepository {
     this.writeAuditLog({
       category: 'auth',
       entityType: 'session',
-      entityId: token,
+      entityId: user.id,
       action: 'login',
       actor: toUserSummary(user),
       summary: `登录成功：${user.display_name}`,
@@ -3203,7 +3240,58 @@ export class ProcessCardRepository {
     };
   }
 
+  private checkDesktopTarget(user: AuthUser, target: string) {
+    if (target === '/') return;
+    const match = /^\/cards\/([A-Za-z0-9_-]+)\/print$/.exec(target);
+    if (match) {
+      const rows = this.sqlite.query<CardRow>('SELECT * FROM process_cards WHERE id = ?', [match[1]]);
+      if (this.buildNotificationItems(rows,user,new Set()).some(item=>item.type==='todo')) return;
+    }
+    throw Object.assign(new Error('待办已变更，请在消息助手重新检查。'),{statusCode:409});
+  }
+
+  async issueDesktopTicket(user:AuthUser, parent:string, target:string) {
+    this.checkDesktopTarget(user,target);
+    const ticket=randomBytes(32).toString('hex');
+    const now=new Date().toISOString();
+    this.sqlite.transaction(()=>{
+      this.sqlite.run('DELETE FROM desktop_tickets WHERE expires_at <= ?', [now]);
+      const [valid]=this.sqlite.query("SELECT 1 FROM sessions WHERE token=? AND user_id=? AND expires_at>? AND desktop_parent=''",[parent,user.id,now]);
+      if(!valid) throw Object.assign(new Error('请重新登录消息助手。'),{statusCode:401});
+      this.sqlite.run('INSERT INTO desktop_tickets(digest,parent,target,expires_at) VALUES(?,?,?,?)',
+        [createHash('sha256').update(ticket).digest('hex'),parent,target,new Date(Date.now()+30000).toISOString()]);
+    });
+    await this.sqlite.persist();
+    return {ticket};
+  }
+
+  async exchangeDesktopTicket(ticket:string,ipAddress:string) {
+    const now=new Date().toISOString();
+    const result=this.sqlite.transaction(()=>{
+      const [grant]=this.sqlite.query<{parent:string;target:string}>(
+        'DELETE FROM desktop_tickets WHERE digest=? AND expires_at>? RETURNING parent,target',
+        [createHash('sha256').update(ticket).digest('hex'),now]);
+      if(!grant) return null;
+      const user=this.sessionUser(grant.parent);
+      if(!user)return null;
+      try {this.checkDesktopTarget(user,grant.target);}
+      catch(error){if((error as {statusCode?:number}).statusCode===409)return null; throw error;}
+      const token=randomBytes(32).toString('hex');
+      this.sqlite.run('INSERT INTO sessions(token,user_id,expires_at,created_at,desktop_parent) VALUES(?,?,?,?,?)',
+        [token,user.id,new Date(Date.now()+2*3600000).toISOString(),now,grant.parent]);
+      this.writeAuditLog({category:'auth',entityType:'session',entityId:user.id,action:'desktop_login',
+        actor:user,summary:'桌面助手独立登录：'+user.displayName,detailText:grant.target,ipAddress});
+      return {token,user,target:grant.target};
+    });
+    await this.sqlite.persist();
+    return result;
+  }
+
   async getAuthUserByToken(token: string): Promise<AuthUser | null> {
+    return this.sessionUser(token);
+  }
+
+  private sessionUser(token:string) {
     const now = new Date().toISOString();
     const [row] = this.sqlite.query<UserRow>(
       `
@@ -3219,10 +3307,13 @@ export class ProcessCardRepository {
         LEFT JOIN user_roles ur ON ur.user_id = u.id
         WHERE s.token = ?
           AND s.expires_at > ?
+          AND (s.desktop_parent = '' OR EXISTS (
+            SELECT 1 FROM sessions p WHERE p.token=s.desktop_parent AND p.user_id=s.user_id AND p.expires_at>?
+          ))
           AND u.is_active = 1
         GROUP BY u.id
       `,
-      [token, now],
+      [token, now, now],
     );
 
     return row ? toUserSummary(row) : null;
@@ -3234,7 +3325,7 @@ export class ProcessCardRepository {
       this.writeAuditLog({
         category: 'auth',
         entityType: 'session',
-        entityId: token,
+        entityId: actor.id,
         action: 'logout',
         actor,
         summary: `退出登录：${actor.displayName}`,
@@ -3430,6 +3521,8 @@ export class ProcessCardRepository {
     if (filters.status?.trim()) {
       whereClauses.push('c.status = ?');
       params.push(filters.status.trim());
+    } else if (filters.history !== 'all') {
+      whereClauses.push("c.status NOT IN ('voided','superseded')");
     }
 
     if (filters.operationCode?.trim()) {
@@ -3497,11 +3590,14 @@ export class ProcessCardRepository {
         FROM process_cards c
         LEFT JOIN users handler ON handler.id = c.current_handler_user_id
         LEFT JOIN card_operations co ON co.card_id = c.id AND co.enabled = 1
-        LEFT JOIN operation_details od ON od.card_operation_id = co.id
-        WHERE ${whereClauses.join(' AND ')}
+        LEFT JOIN operation_details od ON od.card_operation_id = co.id AND co.operation_code = 'heat-treatment'
+        WHERE c.id IN (
+          SELECT c.id FROM process_cards c WHERE ${whereClauses.join(' AND ')}
+          ORDER BY ${sortColumn} ${sortDirection}, c.updated_at DESC, c.id
+          LIMIT ${pageSize} OFFSET ${offset}
+        )
         GROUP BY c.id
-        ORDER BY ${sortColumn} ${sortDirection}, c.updated_at DESC
-        LIMIT ${pageSize} OFFSET ${offset}
+        ORDER BY ${sortColumn} ${sortDirection}, c.updated_at DESC, c.id
       `,
       params,
     );
@@ -3564,6 +3660,28 @@ export class ProcessCardRepository {
     );
   }
 
+  scheduleHistory(keyword: string) {
+    const term = '%' + keyword.trim() + '%';
+    const rows = this.sqlite.query<{
+      id:string; plan_number:string; product_name:string; material:string; specification:string;
+      version_no:number; operation:string; snapshot:string; status:string; updated_at:string;
+    }>(`SELECT c.id,c.plan_number,c.product_name,c.material,c.specification,c.version_no,
+          COALESCE(NULLIF(o.custom_name,''),d.name,h.operation_code) AS operation,
+          h.snapshot,c.status,c.updated_at
+        FROM schedule_revision_history h
+        JOIN process_cards c ON (c.superseded_by_card_id = h.revision_id OR 'void:' || c.id = h.revision_id)
+        LEFT JOIN card_operations o ON o.card_id = c.id AND o.operation_code = h.operation_code
+        LEFT JOIN operation_definitions d ON d.code = h.operation_code
+        WHERE c.plan_number LIKE ? OR c.product_name LIKE ? OR c.material LIKE ?
+        ORDER BY c.updated_at DESC, c.id, o.sort_order LIMIT 201`, [term,term,term]);
+    return {more: rows.length > 200, items:rows.slice(0,200).map(({snapshot,...card}) => {
+      const record = JSON.parse(snapshot) as ProductionProgressRow;
+      return {...card, scheduled:[record.scheduled_start_date,record.scheduled_end_date].filter(Boolean).join(' 至 '),
+        actual:[record.actual_start_date,record.actual_end_date].filter(Boolean).join(' 至 '),
+        weight:record.scheduled_quantity, output:record.completed_quantity, note:record.note, operator:record.updated_by_name};
+    })};
+  }
+
   getProductionSchedule(filters: ProductionScheduleFilters = {}, viewer?: AuthUser): ProductionScheduleOverview {
     const rows = this.sqlite.query<ProductionScheduleRow>(
       `
@@ -3571,6 +3689,7 @@ export class ProcessCardRepository {
           c.id AS card_id,
           COALESCE(NULLIF(origin.created_by_user_id, ''), c.created_by_user_id) AS prepared_user_id,
           c.source_card_id,
+          c.business_card_id,
           c.plan_number,
           c.customer_code,
           c.product_name,
@@ -3587,16 +3706,16 @@ export class ProcessCardRepository {
           co.sort_order,
           co.delivery_time
         FROM process_cards c
-        LEFT JOIN process_cards origin ON origin.id = c.source_card_id
+        LEFT JOIN process_cards origin ON origin.id = c.business_card_id
         JOIN card_operations co ON co.card_id = c.id AND co.enabled = 1
         JOIN operation_definitions od ON od.code = co.operation_code
-        WHERE c.status = 'approved'
+        WHERE ${effectiveScheduleCard}
         ORDER BY c.delivery_date ASC, c.plan_number ASC, co.sort_order ASC
       `,
     );
     const progressRows = this.sqlite.query<ProductionProgressRow>(
       `
-SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_start_date, scheduled_end_date,
+SELECT business_card_id, operation_code, review_required, status, scheduled_quantity, scheduled_start_date, scheduled_end_date,
                actual_start_date, actual_end_date,
                completed_quantity, note, updated_by_name, updated_at
         FROM production_operation_progress
@@ -3622,6 +3741,8 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     const operationIndexes = new Map<string, number>();
 
     rows.forEach((row) => {
+      if (keyword && ![row.plan_number,row.customer_code,row.product_name,row.material,row.specification]
+        .join(' ').toLowerCase().includes(keyword)) return;
       const operationIndex = operationIndexes.get(row.card_id) ?? 0;
       const plannedEndDate = normalizeScheduleDate(row.delivery_time);
       const previousEnd = scheduleCursor.get(row.card_id) || normalizeScheduleDate(row.order_date);
@@ -3639,12 +3760,6 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
       }
       operationIndexes.set(row.card_id, operationIndex + 1);
 
-      const searchable = [row.plan_number, row.customer_code, row.product_name, row.material, row.specification]
-        .join(' ')
-        .toLowerCase();
-      if (keyword && !searchable.includes(keyword)) {
-        return;
-      }
       if (operationCode && row.operation_code !== operationCode) {
         return;
       }
@@ -3652,7 +3767,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
         return;
       }
 
-      const businessCardId = row.source_card_id || row.card_id;
+      const businessCardId = row.business_card_id;
       const savedProgress = progressMap.get(`${businessCardId}\u0000${row.operation_code}`);
       let card = grouped.get(row.card_id);
       if (!card) {
@@ -3684,8 +3799,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
         ],
       ].filter(([start, end]) => start && end);
       const overlapsRange = ranges.some(([start, end]) =>
-        (!rangeStart || !dayjs(end).isBefore(rangeStart, 'day')) &&
-        (!rangeEnd || !dayjs(start).isAfter(rangeEnd, 'day')),
+        (!rangeStart || end >= rangeStart) && (!rangeEnd || start <= rangeEnd),
       );
       if (!overlapsRange) {
         return;
@@ -3703,6 +3817,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
         hasDateIssue,
         progress: {
           status: savedProgress?.status ?? 'not_started',
+          reviewRequired: Boolean(savedProgress?.review_required),
           scheduledQuantity: savedProgress?.scheduled_quantity ?? '',
           scheduledStartDate: savedProgress?.scheduled_start_date ?? '',
           scheduledEndDate: savedProgress?.scheduled_end_date ?? '',
@@ -3752,16 +3867,16 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     const [operation] = this.sqlite.query<ProductionScheduleRow>(
       `
         SELECT
-          c.id AS card_id, c.source_card_id, c.plan_number, c.customer_code, c.product_name,
+          c.id AS card_id, c.source_card_id, c.business_card_id, c.plan_number, c.customer_code, c.product_name,
           COALESCE(NULLIF(origin.created_by_user_id, ''), c.created_by_user_id) AS prepared_user_id,
           c.material, c.specification, c.quantity, c.order_date, c.delivery_date, c.version_no,
           co.operation_code, od.name AS operation_name, co.custom_name, co.department,
           co.sort_order, co.delivery_time
         FROM process_cards c
-        LEFT JOIN process_cards origin ON origin.id = c.source_card_id
+        LEFT JOIN process_cards origin ON origin.id = c.business_card_id
         JOIN card_operations co ON co.card_id = c.id AND co.enabled = 1
         JOIN operation_definitions od ON od.code = co.operation_code
-        WHERE c.id = ? AND c.status = 'approved' AND co.operation_code = ?
+        WHERE c.id = ? AND ${effectiveScheduleCard} AND co.operation_code = ?
       `,
       [payload.cardId, payload.operationCode],
     );
@@ -3772,17 +3887,22 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
       throw Object.assign(new Error('仅管理员或具有编制角色的账号可维护排产和实际生产记录。'), { statusCode: 403 });
     }
 
-    const businessCardId = operation.source_card_id || operation.card_id;
+    const businessCardId = operation.business_card_id;
+    this.sqlite.transaction(() => {
+    const active = this.sqlite.query(`SELECT c.id FROM process_cards c WHERE c.id = ? AND ${effectiveScheduleCard}
+      ${appConfig.dbClient === 'postgres' ? 'FOR UPDATE OF c' : ''}`, [payload.cardId]);
     const [before] = this.sqlite.query<ProductionProgressRow>(
-      `SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_start_date, scheduled_end_date,
+      `SELECT business_card_id, operation_code, review_required, status, scheduled_quantity, scheduled_start_date, scheduled_end_date,
               actual_start_date, actual_end_date,
               completed_quantity, note, updated_by_name, updated_at
        FROM production_operation_progress
        WHERE business_card_id = ? AND operation_code = ?`,
       [businessCardId, payload.operationCode],
     );
+    if (!active.length || (before?.updated_at ?? '') !== payload.expectedUpdatedAt) {
+      throw Object.assign(new Error('工艺卡或进度已更新，请重新查询后再登记。'), { statusCode: 409 });
+    }
     const now = new Date().toISOString();
-    this.sqlite.transaction(() => {
       this.sqlite.run(
         `
           INSERT INTO production_operation_progress
@@ -3791,6 +3911,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
            completed_quantity, note, updated_by_user_id, updated_by_name, created_at, updated_at, scheduled_quantity)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (business_card_id, operation_code) DO UPDATE SET
+            review_required = 0,
             status = excluded.status,
             scheduled_quantity = excluded.scheduled_quantity,
             scheduled_start_date = excluded.scheduled_start_date,
@@ -3814,9 +3935,13 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
         category: 'process_card',
         entityType: 'production_operation_progress',
         entityId: `${businessCardId}:${payload.operationCode}`,
-        action: 'update_production_progress',
+        action: before?.review_required ? 'review_production_progress' : 'update_production_progress',
         actor,
-        summary: `更新生产进度：${operation.plan_number} · ${operation.custom_name || operation.operation_name}`,
+        summary: `${before?.review_required ? '复核继承进度' : '更新生产进度'}：${operation.plan_number} · ${operation.custom_name || operation.operation_name}`,
+        detailText: before?.review_required ? (before.scheduled_quantity === payload.scheduledQuantity &&
+          before.scheduled_start_date === payload.scheduledStartDate && before.scheduled_end_date === payload.scheduledEndDate &&
+          before.actual_start_date === payload.actualStartDate && before.actual_end_date === payload.actualEndDate &&
+          before.completed_quantity === payload.completedQuantity && before.note === payload.note ? '确认沿用' : '重新登记') : '',
         changes: [
           { field: '排产重量（kg）', before: before?.scheduled_quantity ?? '', after: payload.scheduledQuantity },
           { field: '实际排产开始日期', before: before?.scheduled_start_date ?? '', after: payload.scheduledStartDate },
@@ -4003,6 +4128,8 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     const versionNo = Math.max(1, source.versionNo) + 1;
 
     this.sqlite.transaction(() => {
+      this.lockCurrentCard(sourceCardId, source.updatedAt);
+      this.assertNoRevision(sourceCardId);
       this.sqlite.run(
         `
           INSERT INTO process_cards
@@ -4052,11 +4179,12 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
           now,
         ],
       );
+      this.sqlite.run('UPDATE process_cards SET business_card_id = (SELECT business_card_id FROM process_cards WHERE id = ?) WHERE id = ?', [sourceCardId, revisionId]);
       this.writeOperations(revisionId, source.operations);
       this.sqlite.run(
         `
-          INSERT INTO process_card_plan_links (card_id, production_plan_id, created_at)
-          SELECT ?, production_plan_id, ?
+          INSERT INTO process_card_plan_links (card_id, production_plan_id, created_at, file_key)
+          SELECT ?, production_plan_id, ?, file_key
           FROM process_card_plan_links
           WHERE card_id = ?
         `,
@@ -4096,8 +4224,36 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
       sourceCardId: source.id ?? current.sourceCardId,
       sourceVersionNo: source.versionNo,
       currentVersionNo: current.versionNo,
-      changes: buildProcessCardChanges(source, current),
+      changes: [...buildProcessCardChanges(source, current), ...this.attachmentChanges(current.sourceCardId,cardId)],
     };
+  }
+
+  private attachmentChanges(previous:string,current:string): AuditLogChange[] {
+    const before = this.getProductionPlanForCard(previous);
+    const after = this.getProductionPlanForCard(current);
+    if (before?.fileKey === after?.fileKey) return [];
+    const label = (file:ProductionPlanAttachment|null) => file
+      ? file.planNumber + ' · ' + (this.getPlanFile(file.fileKey)?.updated_at ?? file.createdAt) : '未关联';
+    return [{field:'计划单附件',before:label(before),after:label(after)}];
+  }
+
+  recordConflict(id:string, actor:AuthUser, ipAddress:string) {
+    this.writeAuditLog({category:'process_card',entityType:'process_card',entityId:id,actor,ipAddress,
+      action:'edit_conflict',summary:'检测到并发修改，已阻止过期提交'});
+  }
+
+  private lockCurrentCard(id: string, expected?: string) {
+    const [row] = this.sqlite.query<CardRow>(`SELECT * FROM process_cards WHERE id = ? ${appConfig.dbClient === 'postgres' ? 'FOR UPDATE' : ''}`, [id]);
+    if (!row || !expected || row.updated_at !== expected) {
+      throw Object.assign(new Error('工艺卡已变更或页面已过期，本次操作未执行。请刷新后重新核对。'), {statusCode: 409});
+    }
+    return row;
+  }
+
+  private assertNoRevision(id: string) {
+    if (this.sqlite.query("SELECT id FROM process_cards WHERE source_card_id = ? AND status NOT IN ('voided','superseded')", [id]).length) {
+      throw new Error('存在未结束的修订稿，请先处理修订稿。');
+    }
   }
 
   async saveProcessCard(input: ProcessCardPayload, actor: AuthUser, ipAddress = '') {
@@ -4121,7 +4277,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     const isNewCard = !payload.id;
 
     this.sqlite.transaction(() => {
-      const [existing] = this.sqlite.query<CardRow>('SELECT * FROM process_cards WHERE id = ?', [cardId]);
+      const existing = payload.id ? this.lockCurrentCard(cardId, payload.updatedAt) : null;
 
       if (existing) {
         this.assertCanEditCard(existing, actor);
@@ -4213,6 +4369,16 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
         );
       }
 
+      this.sqlite.run("UPDATE process_cards SET business_card_id = id WHERE id = ? AND business_card_id = ''", [cardId]);
+      if (payload.planFileKey !== undefined) {
+        const file = payload.planFileKey ? this.getPlanFile(payload.planFileKey) : null;
+        if (payload.planFileKey && (!file || file.plan_number !== payload.planNumber.trim() || !this.getProductionPlanRecord(file.id))) {
+          throw new Error('附件与计划单号不匹配，请重新选择。');
+        }
+        this.sqlite.run('DELETE FROM process_card_plan_links WHERE card_id = ?', [cardId]);
+        if (file) this.sqlite.run('INSERT INTO process_card_plan_links(card_id,production_plan_id,created_at,file_key) VALUES(?,?,?,?)',
+          [cardId, file.id, now, file.stored_name]);
+      }
       this.writeOperations(cardId, payload.operations);
     });
 
@@ -4265,6 +4431,8 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     const next = getActionResult(card, payload.action, comment, actor);
 
     this.sqlite.transaction(() => {
+      this.lockCurrentCard(cardId, payload.expectedUpdatedAt);
+      if (card.updated_at !== payload.expectedUpdatedAt) throw new Error('流程已变化，请刷新。');
       this.sqlite.run(
         `
           UPDATE process_cards
@@ -4295,6 +4463,10 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
       );
 
       if (payload.action === 'approve' && card.source_card_id) {
+        const counts = transitionSchedule(this.sqlite, card.source_card_id, cardId, appConfig.dbClient === 'postgres');
+        this.writeAuditLog({category:'process_card',entityType:'process_card',entityId:cardId,actor,ipAddress,
+          action:'transition_schedule',summary:`排程换版：${card.plan_number} · V${card.version_no}`,
+          detailText:`沿用 ${counts.inherited} 项，变更待复核 ${counts.review} 项，移出归档 ${counts.archived} 项`});
         this.sqlite.run(
           `
             UPDATE process_cards
@@ -4349,7 +4521,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     return this.getProcessCard(cardId, actor);
   }
 
-  async voidProcessCard(id: string, actor: AuthUser, ipAddress = '') {
+  async voidProcessCard(id: string, actor: AuthUser, ipAddress = '', input?: unknown) {
     if (!isAdmin(actor)) {
       throw new Error('仅管理员可以作废工艺卡。');
     }
@@ -4362,16 +4534,28 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     if (card.status === 'voided') {
       return this.getProcessCard(id, actor);
     }
+    if (card.status === 'superseded') throw new Error('历史版本不能作废。');
+    const {reason, expectedUpdatedAt} = z.object({reason:z.string().trim().min(1).max(500), expectedUpdatedAt:z.string()}).parse(input);
 
     const now = new Date().toISOString();
     this.sqlite.transaction(() => {
+      this.lockCurrentCard(id, expectedUpdatedAt);
+      if (card.updated_at !== expectedUpdatedAt) throw new Error('状态已变化，请刷新。');
+      this.assertNoRevision(id);
+      if (card.status === 'approved') {
+        for (const row of this.sqlite.query<ProductionProgressRow>(
+          'SELECT * FROM production_operation_progress WHERE business_card_id = (SELECT business_card_id FROM process_cards WHERE id = ?)', [id])) {
+          this.sqlite.run('INSERT INTO schedule_revision_history(revision_id,operation_code,snapshot) VALUES(?,?,?)',
+            ['void:' + id, row.operation_code, JSON.stringify(row)]);
+        }
+      }
       this.sqlite.run(
         `
           UPDATE process_cards
-          SET status = ?, current_handler_user_id = ?, locked_at = ?, updated_at = ?
+          SET status = ?, current_handler_user_id = ?, locked_at = ?, updated_at = ?, last_return_comment = ?
           WHERE id = ?
         `,
-        ['voided', '', now, now, id],
+        ['voided', '', now, now, '作废原因：' + reason, id],
       );
       this.writeAuditLog({
         category: 'process_card',
@@ -4380,7 +4564,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
         action: 'void',
         actor,
         summary: `作废工艺卡：${card.plan_number || card.product_name || id}`,
-        detailText: '管理员作废了该工艺卡。',
+        detailText: '作废原因：' + reason,
         changes: [
           { field: '流程状态', before: card.status, after: 'voided' },
         ],
@@ -4402,6 +4586,8 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
       return { success: true };
     }
     this.sqlite.transaction(() => {
+      this.lockCurrentCard(id, card.updated_at);
+      if (card.status !== 'draft') throw new Error('仅草稿可以强制删除，请改用作废。');
       this.sqlite.run('DELETE FROM process_cards WHERE id = ?', [id]);
       this.writeAuditLog({
         category: 'process_card',
@@ -4434,6 +4620,7 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
       throw new Error('当前状态下你没有删除这张工艺卡的权限。');
     }
     this.sqlite.transaction(() => {
+      this.lockCurrentCard(id, card.updated_at);
       this.sqlite.run('DELETE FROM process_cards WHERE id = ?', [id]);
       this.writeAuditLog({
         category: 'process_card',
@@ -4453,14 +4640,22 @@ SELECT business_card_id, operation_code, status, scheduled_quantity, scheduled_s
     await this.sqlite.persist();
   }
 
+  effectiveVersion(id: string) {
+    const [row] = this.sqlite.query<{id:string;version_no:number}>(`SELECT c.id,c.version_no FROM process_cards c
+      WHERE c.business_card_id = (SELECT business_card_id FROM process_cards WHERE id = ?) AND ${effectiveScheduleCard}`, [id]);
+    return row ? {id:row.id,versionNo:row.version_no} : null;
+  }
+
   async buildBatchExport(request: BatchExportRequest) {
     const payload = z.object({ ids: z.array(z.string()).min(1) }).parse(request);
-    const cards = await Promise.all(payload.ids.map((id) => this.getProcessCard(id, null)));
+    const ids = [...new Set(payload.ids)];
+    const cards = this.sqlite.query<{id:string;plan_number:string}>(`SELECT c.id,c.plan_number FROM process_cards c
+      WHERE c.id IN (${ids.map(()=>'?').join(',')}) AND ${effectiveScheduleCard}`, ids);
+    if (cards.length !== ids.length) throw new Error('仅当前有效的已批准工艺卡可正式打印或导出，请刷新后重新选择。');
     return cards
-      .filter((card): card is ProcessCardPayload => Boolean(card))
       .map((card) => ({
         id: card.id ?? '',
-        planNumber: card.planNumber,
+        planNumber: card.plan_number,
         printUrl: `/cards/${card.id}/print`,
         exportHint: '请在打印预览页中使用浏览器“另存为 PDF”导出。',
       }));

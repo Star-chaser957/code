@@ -10,6 +10,11 @@ import type {
 } from '../../shared/types';
 
 export const processCardRoutes: FastifyPluginAsync = async (fastify) => {
+  fastify.addHook('onError', async (request,reply,error) => {
+    if (error.statusCode !== 409) return;
+    const actor = await requireAuth(request,reply);
+    if (actor) repository.recordConflict((request.params as {id:string}).id,actor,request.ip);
+  });
   fastify.get('/', async (request, reply) => {
     const user = await requireAuth(request, reply);
     if (!user) {
@@ -64,16 +69,6 @@ export const processCardRoutes: FastifyPluginAsync = async (fastify) => {
     return { item: repository.getProductionPlanForCard(id) };
   });
 
-  fastify.put('/:id/production-plan', async (request, reply) => {
-    const user = await requireAuth(request, reply);
-    if (!user) {
-      return;
-    }
-
-    const { id } = request.params as { id: string };
-    const { productionPlanId = '' } = request.body as { productionPlanId?: string };
-    return repository.linkProductionPlanToCard(id, productionPlanId, user);
-  });
 
   fastify.get('/:id', async (request, reply) => {
     const user = await requireAuth(request, reply);
@@ -89,7 +84,7 @@ export const processCardRoutes: FastifyPluginAsync = async (fastify) => {
       return { message: '工艺卡不存在。' };
     }
 
-    return card;
+    return { ...card, effectiveVersion: repository.effectiveVersion(id), planAttachment: repository.getProductionPlanForCard(id) };
   });
 
   fastify.post('/', async (request, reply) => {
@@ -163,7 +158,7 @@ export const processCardRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const { id } = request.params as { id: string };
-    return repository.voidProcessCard(id, user, request.ip);
+    return repository.voidProcessCard(id, user, request.ip, request.body);
   });
 
   fastify.delete('/:id/force', async (request, reply) => {
